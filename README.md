@@ -1,10 +1,19 @@
-# AndroidVPS Panel Web v1.2.0
+# AndroidVPS Panel Web v1.2.1
 
 Panel web di dalam Debian HP (aplikasi AndroidVPS), tampilan + fitur
 menyamai aplikasi semaksimal yang bisa dari dalam Debian proot.
 Satu file Node.js nol dependency, ringan untuk HP kentang.
 HP cukup menjalankan aplikasi AndroidVPS; panel diakses dari browser
 PC lewat LAN (`http://IP-HP:8091`) atau Cloudflare Tunnel.
+
+## v1.2.1 — perbaikan bug
+
+- Fix panel kosong setelah login (menu + konten tidak muncul): fungsi
+  `showLog` yang hilang kini didefinisikan; menu navigasi dirender
+  statis di HTML dan error render tampil sebagai pesan, bukan halaman
+  kosong. HTML panel `Cache-Control: no-store`.
+- Fix terminal: `cd folder && perintah` dan `cd folder; perintah`
+  kini benar (argumen cd pertama saja, sisa jalan di folder baru).
 
 ## Install / update
 

@@ -8,7 +8,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const net = require('net');
-const PANEL_VERSION = '1.2.0';
+const PANEL_VERSION = '1.2.1';
 const { exec, execFile } = require('child_process');
 
 const PORT = parseInt(process.env.PANEL_PORT || '8091', 10);
@@ -663,7 +663,7 @@ async function liveStatus() {
 }
 
 const LOGIN_HTML = `<!doctype html><html lang="id"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>AndroidVPS Panel — Login</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 100 100%27%3E%3Crect width=%27100%27 height=%27100%27 rx=%2722%27 fill=%27%23E3A455%27/%3E%3C/svg%3E"><title>AndroidVPS Panel — Login</title>
 <style>
 *{box-sizing:border-box}body{background:#0B0C0E;color:#F2F4F7;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}
 .card{width:min(92vw,380px);background:#141619;border:1px solid #2C3137;border-radius:20px;padding:32px 28px;box-shadow:0 24px 60px rgba(0,0,0,.5)}
@@ -689,7 +689,7 @@ button:hover{filter:brightness(1.07)}
 </form></body></html>`;
 
 const APP_HTML = `<!doctype html><html lang="id"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>AndroidVPS Panel</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 100 100%27%3E%3Crect width=%27100%27 height=%27100%27 rx=%2722%27 fill=%27%23E3A455%27/%3E%3C/svg%3E"><title>AndroidVPS Panel</title>
 <style>
 *{box-sizing:border-box}
 :root{--ink:#0B0C0E;--surface:#141619;--raised:#1B1E22;--line:#2C3137;--text:#F2F4F7;--sub:#A7AFB8;--accent:#E3A455;--accent-ink:#1A1207;--ok:#77C98B;--danger:#F06A6A}
@@ -817,10 +817,10 @@ button.loading::after{content:"";width:13px;height:13px;margin-left:8px;border-r
 <aside>
 <div class="brand"><div class="mark"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></div>
 <div><b>AndroidVPS</b><span>Panel web</span></div></div>
-<nav id="nav"></nav>
+<nav id="nav"><button data-v="dash" class="on" onclick="go('dash')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg>Dashboard</button><button data-v="services" class="" onclick="go('services')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>Services</button><button data-v="projects" class="" onclick="go('projects')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects</button><button data-v="files" class="" onclick="go('files')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>File</button><button data-v="term" class="" onclick="go('term')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>Terminal</button><button data-v="tunnel" class="" onclick="go('tunnel')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19a4.5 4.5 0 0 0 .4-9A7 7 0 0 0 4.3 12 4 4 0 0 0 6 19z"/></svg>Tunnel</button><button data-v="settings" class="" onclick="go('settings')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z"/></svg>Settings</button></nav>
 <div class="sidefoot"><span class="dot" id="sideDot"></span><span id="sideStat">Menghubungkan…</span><br><span id="sideHost"></span></div>
 </aside>
-<main id="main"></main>
+<main id="main"><div class="card empty">Memuat panel…</div></main>
 <script>
 const ICONS={
 dash:'<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg>',
@@ -838,8 +838,8 @@ function fmt(n){if(!n&&n!==0)return'—';if(n<1024)return n+' B';const u=['KB','
 function pct(used,total){return total?Math.min(100,Math.round(used/total*100)):0}
 function bar(p){return '<div class="bar"><i class="'+(p>=90?'hot':'')+'" style="width:'+p+'%"></i></div>'}
 function head(t,sub){return '<div class="pagehead"><div><h2>'+t+'</h2><p>'+sub+'</p></div><div class="spacer"></div><span class="badge"><span class="dot" style="margin:0"></span>Panel online</span></div>'}
-function renderNav(){$('nav').innerHTML=MENUS.map(m=>'<button class="'+(view===m[0]?'on':'')+'" onclick="go(\\''+m[0]+'\\')">'+ICONS[m[0]]+m[1]+'</button>').join('')}
-function go(v){view=v;try{history.replaceState(null,'','#'+v)}catch(e){}renderNav();({dash:vDash,services:vServices,projects:vProjects,files:vFiles,term:vTerm,tunnel:vTunnel,settings:vSettings}[v])()}
+function renderNav(){document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b.dataset.v===view))}
+function go(v){view=v;try{history.replaceState(null,'','#'+v)}catch(e){}renderNav();const fn={dash:vDash,services:vServices,projects:vProjects,files:vFiles,term:vTerm,tunnel:vTunnel,settings:vSettings}[v]||vDash;Promise.resolve().then(fn).catch(err=>{console.error(err);$('main').innerHTML=head('Ada error','Halaman ini gagal dimuat, menu lain tetap bisa dibuka')+'<div class="card"><div class="lbl">Error</div><div class="sub mono">'+esc(err&&err.message||err)+'</div>'+'<div class="row"><button class="btn primary" onclick="go(\\''+v+'\\')">Coba lagi</button>'+'<button class="btn" onclick="location.reload()">Refresh panel</button></div></div>'})}
 async function api(p,opt){const r=await fetch(p,opt);return r.json()}
 
 
@@ -890,14 +890,14 @@ async function vDash(){
  dash();
 }
 async function dash(){
- let s;try{s=await api('/api/stats')}catch(e){return}
+ let s;try{s=await api('/api/stats')}catch(e){if(view==='dash'&&$('hero'))$('hero').innerHTML='<div><div class="big">Gagal memuat status</div><div class="sub">'+esc(e.message||e)+'</div></div>';return}
  if(view!=='dash')return;
  $('sideStat').textContent='Server jalan';$('sideHost').textContent=s.hostname+' · '+s.platform;
  const load1=parseFloat(s.load)||0;loadHist.push(load1);if(loadHist.length>60)loadHist.shift();
  $('hero').innerHTML='<span class="dot" style="width:12px;height:12px"></span><div><div class="big">Server jalan</div><div class="sub">'+esc(s.hostname)+' · '+esc(s.platform)+' · '+s.cpus+' core · panel jalan '+esc(s.panelUptime)+'</div></div><div class="spacer"></div><span class="badge">RAM panel '+fmt(s.panelRss)+'</span>';
  const ramUsed=s.memTotal-s.memAvail,ramP=pct(ramUsed,s.memTotal);
  const swapUsed=s.swapTotal-s.swapFree,swapP=pct(swapUsed,s.swapTotal);
- const df=s.disk.split(/\\s+/);const diskP=parseInt((df[4]||'').replace('%',''))||0;
+ const df=String(s.disk||'').split(/\\s+/);const diskP=parseInt((df[4]||'').replace('%',''))||0;
  const card=(l,v,sub,extra)=>'<div class="card"><div class="lbl">'+l+'</div><div class="val">'+v+'</div><div class="sub">'+sub+'</div>'+(extra||'')+'</div>';
  $('cards').innerHTML=
   card('Load CPU',esc(s.load),s.cpus+' core · 1 / 5 / 15 menit')+
@@ -905,11 +905,11 @@ async function dash(){
   card('Swap',s.swapTotal?fmt(s.swapFree)+' bebas':'Tidak ada',s.swapTotal?'terpakai '+fmt(swapUsed)+' dari '+fmt(s.swapTotal)+' ('+swapP+'%)':'swap tidak terdeteksi',s.swapTotal?bar(swapP):'')+
   card('Disk /',(df[3]||'—')+' bebas','terpakai '+(df[2]||'—')+' dari '+(df[1]||'—')+' ('+diskP+'%)',bar(diskP))+
   card('Panel jalan',esc(s.panelUptime),'RAM panel '+fmt(s.panelRss))+
-  card('Waktu server',esc(s.time.split(' ').slice(0,5).join(' ')),esc(s.time));
+  card('Waktu server',esc(String(s.time||'—').split(' ').slice(0,5).join(' ')),esc(s.time||''));
  drawSpark(s.cpus);
- const h=await api('/api/health');if(view!=='dash')return;
+ let h={items:[]};try{h=await api('/api/health')}catch(e){if(view==='dash'&&$('health'))$('health').innerHTML='<div class="empty">Health check gagal: '+esc(e.message||e)+'</div>'}if(view!=='dash')return;
  $('health').innerHTML='<table><tr><th>Layanan</th><th>Alamat</th><th>Status</th><th>Latency</th></tr>'+
-  h.items.map(x=>'<tr><td><b>'+esc(x.name)+'</b></td><td class="mono">'+esc(x.url)+'</td><td>'+(x.code?'<span class="badge">HTTP '+x.code+'</span>':'<span class="badge down">Tidak merespons</span>')+'</td><td>'+(x.ms!=null?x.ms+' ms':'—')+'</td></tr>').join('')+'</table>';
+  (h.items||[]).map(x=>'<tr><td><b>'+esc(x.name)+'</b></td><td class="mono">'+esc(x.url)+'</td><td>'+(x.code?'<span class="badge">HTTP '+x.code+'</span>':'<span class="badge down">Tidak merespons</span>')+'</td><td>'+(x.ms!=null?x.ms+' ms':'—')+'</td></tr>').join('')+'</table>';
  $('procs').innerHTML=procTable(s.procs);
  $('ports').innerHTML=portTable(s.ports);
 }
@@ -1155,6 +1155,7 @@ function modal(html){
   const inp=m.querySelector('input,textarea,select'); if(inp)inp.focus();
 }
 function closeModal(){const m=$('modalWrap'); if(m)m.remove()}
+function showLog(title,text){modal('<h3 style="margin:0 0 10px">'+esc(title||'Log')+'</h3><pre>'+ansiHtml(text||'(log kosong)')+'</pre><div class="row" style="margin-bottom:0"><button class="btn" onclick="closeModal()">Tutup</button></div>')}
 function typedConfirm(title, name, btnLabel, onOk){
   modal('<h3 style="margin:0 0 10px">'+esc(title)+'</h3><p class="muted">Ketik <b>'+esc(name)+'</b> untuk konfirmasi. Aksi ini tidak bisa dibatalkan.</p>'+
   '<input id="tcIn" style="width:100%" placeholder="'+esc(name)+'"><div class="row" style="margin-bottom:0">'+
@@ -1842,7 +1843,7 @@ function startLive(){
       const d=JSON.parse(e.data);
       if(d.sync&&d.sync.mtime){
         if(lastSyncMtime&&d.sync.mtime!==lastSyncMtime&&(view==='projects'||view==='services')){
-          toast('State APK berubah, memuat ulang'); render();
+          toast('State APK berubah, memuat ulang'); go(view);
         }
         lastSyncMtime=d.sync.mtime;
       }
@@ -1897,7 +1898,7 @@ vSettings=async function(){
 };
 
 api('/api/stats').then(s=>{$('sideStat').textContent='Server jalan';$('sideHost').textContent=s.hostname+' · '+s.platform}).catch(()=>{});
-renderNav();go((location.hash||'#dash').slice(1) in {dash:1,services:1,projects:1,files:1,term:1,tunnel:1,settings:1}?(location.hash||'#dash').slice(1):'dash');
+try{renderNav();go((location.hash||'#dash').slice(1) in {dash:1,services:1,projects:1,files:1,term:1,tunnel:1,settings:1}?(location.hash||'#dash').slice(1):'dash')}catch(err){console.error(err);$('main').innerHTML='<div class="card"><div class="lbl">Panel gagal start</div><div class="sub mono">'+esc(err&&err.message||err)+'</div><div class="row"><button class="btn primary" onclick="location.reload()">Refresh panel</button></div></div>'}
 setInterval(()=>{if(view==='dash')dash()},15000);
 </script></body></html>`;
 
@@ -2007,12 +2008,18 @@ const server = http.createServer(async (req, res) => {
       const d = await readJson(req);
       const cmd = String(d.cmd || '').trim();
       if (!cmd) return json(res, 400, { error: 'perintah kosong' });
-      const cd = /^cd(?:\s+(.+))?$/.exec(cmd);
+      const cd = /^cd(?:\s+("[^"]*"|'[^']*'|[^\s;&|]+))?\s*(?:(&&|;)\s*([\s\S]+))?$/.exec(cmd);
       if (cd) {
-        const dest = cd[1] ? path.resolve(termCwd, cd[1].replace(/^~(?=\/|$)/, os.homedir())) : os.homedir();
-        try { if (!(await fs.promises.stat(dest)).isDirectory()) throw new Error('bukan folder'); termCwd = dest; }
-        catch (e) { return json(res, 200, { output: 'cd: ' + e.message, cwd: termCwd }); }
-        return json(res, 200, { output: '', cwd: termCwd });
+        const arg = cd[1] ? cd[1].replace(/^["']|["']$/g, '') : '';
+        const dest = arg ? path.resolve(termCwd, arg.replace(/^~(?=\/|$)/, os.homedir())) : os.homedir();
+        let cdErr = '';
+        try { if (!(await fs.promises.stat(dest)).isDirectory()) throw new Error('bukan folder: ' + arg); termCwd = dest; }
+        catch (e) { cdErr = 'cd: ' + (e.code === 'ENOENT' ? 'folder tidak ada: ' + arg : e.message); }
+        if (!cd[3]) return json(res, 200, { output: cdErr, cwd: termCwd });
+        if (cdErr && cd[2] === '&&') return json(res, 200, { output: cdErr, cwd: termCwd });
+        const r2 = await run(cd[3], { cwd: termCwd, timeout: 30000, shell: '/bin/bash', env: Object.assign({}, process.env, { TERM: 'xterm-256color' }) });
+        const code2 = r2.err && typeof r2.err.code === 'number' ? '\n[exit ' + r2.err.code + ']' : '';
+        return json(res, 200, { output: (cdErr ? cdErr + '\n' : '') + r2.out + code2, cwd: termCwd });
       }
       const r = await run(cmd, { cwd: termCwd, timeout: 30000, shell: '/bin/bash', env: Object.assign({}, process.env, { TERM: 'xterm-256color' }) });
       const code = r.err && typeof r.err.code === 'number' ? '\n[exit ' + r.err.code + ']' : '';
