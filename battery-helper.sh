@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # battery-helper.sh — anti-lock + jembatan baterai/sinyal Android -> panel
-# web AndroidVPS. v1.4.4: layar mati/lock tidak lagi membunuh server.
+# web AndroidVPS. v1.4.5: layar mati/lock tidak lagi membunuh server.
 #
 # Kenapa perlu: panel jalan di dalam Debian proot; /system Android tidak
 # ter-bind ke proot, jadi panel tidak bisa menyentuh Android walau HP root
@@ -28,9 +28,10 @@
 #   curl -LO https://raw.githubusercontent.com/rqzaa/androidvps-panel/main/battery-helper.sh
 #   su -c "sh $PWD/battery-helper.sh"
 # Update: Ctrl+C helper lama, ulangi curl + su di atas (instance lama
-# juga dimatikan by PID otomatis). v1.4.4: su shell sering PATH kosong
-# sehingga settings/svc/device_config tidak ketemu — helper kini export
-# PATH /system/bin + panggil binary absolut + catat stderr asli.
+# juga dimatikan by PID otomatis). v1.4.5: binary ketemu tapi wrapper
+# app_process exit 2 tanpa stderr (namespace/CLASSPATH su Magisk) —
+# helper kini relaunch via nsenter ke namespace init, export
+# BOOTCLASSPATH framework, dan fallback app_process langsung.
 # Prompt Magisk: tap Allow + centang ingat pilihan. Kalau prompt tidak
 # muncul, buka aplikasi Magisk -> Superuser, beri izin root ke Termux,
 # lalu ulangi. Biarkan Termux jalan (jangan swipe-kill), layar boleh mati.
@@ -75,6 +76,49 @@ BIN_DEVICE_CONFIG="$(resolve_bin device_config)"
 BIN_SWAPOFF="$(resolve_bin swapoff)"
 BIN_SWAPON="$(resolve_bin swapon)"
 BIN_MKSWAP="$(resolve_bin mkswap)"
+BIN_APP_PROCESS="$(resolve_bin app_process)"
+BIN_NSENTER="$(resolve_bin nsenter)"
+BIN_ENV="$(resolve_bin env)"
+FRAMEWORK_DIR="${FRAMEWORK_DIR:-/system/framework}"
+
+# v1.4.5: su Magisk dari Termux sering di mount namespace sendiri tanpa
+# framework ter-bind benar -> wrapper settings/svc/device_config (script
+# app_process) exit 2 tanpa stderr walau binary ketemu. Relaunch diri
+# sekali ke namespace init (pid 1): mount/uts/ipc/net/pid. Guard env
+# anti-loop; hanya di Android asli (/system/bin/settings ada) atau
+# FORCE_NSENTER=1 (tes). Gagal nsenter -> lanjut tanpa, bukan mati.
+case "$0" in /*) SELF="$0" ;; *) SELF="$PWD/$0" ;; esac
+NSENTERED=0
+[ -n "$ANTI_LOCK_NSENTERED" ] && NSENTERED=1
+if [ -z "$ANTI_LOCK_NSENTERED" ] && [ -x "$BIN_NSENTER" ] && [ -f "$SELF" ] \
+   && { [ -x /system/bin/settings ] || [ "$FORCE_NSENTER" = "1" ]; } \
+   && [ "$(id -u 2>/dev/null)" = "0" ]; then
+  MNT_SELF="$(readlink /proc/self/ns/mnt 2>/dev/null)"
+  MNT_INIT="$(readlink /proc/1/ns/mnt 2>/dev/null)"
+  if [ -n "$MNT_SELF" ] && [ -n "$MNT_INIT" ] && [ "$MNT_SELF" != "$MNT_INIT" ]; then
+    if "$BIN_NSENTER" -t 1 -m -u -i -n -p -- true 2>/dev/null; then
+      echo "battery-helper: relaunch ke namespace init via nsenter..."
+      exec "$BIN_NSENTER" -t 1 -m -u -i -n -p -- "$BIN_ENV" ANTI_LOCK_NSENTERED=1 sh "$SELF" "$@"
+    else
+      echo "battery-helper: nsenter ke init gagal, lanjut di namespace sekarang."
+    fi
+  fi
+fi
+
+# BOOTCLASSPATH/CLASSPATH sering hilang di su Magisk -> app_process
+# tidak bisa load framework -> exit 2. Bangun dari jar standar yang ada.
+if [ -z "$BOOTCLASSPATH" ]; then
+  for j in core-oj core-libart okhttp bouncycastle apache-xml core-icu4j \
+           framework ext telephony-common voip-common ims-common \
+           framework-atb-backward-compat; do
+    [ -f "$FRAMEWORK_DIR/$j.jar" ] && BOOTCLASSPATH="${BOOTCLASSPATH:+$BOOTCLASSPATH:}$FRAMEWORK_DIR/$j.jar"
+  done
+  export BOOTCLASSPATH
+fi
+if [ -z "$CLASSPATH" ] && [ -f "$FRAMEWORK_DIR/framework.jar" ]; then
+  CLASSPATH="$FRAMEWORK_DIR/framework.jar"; export CLASSPATH
+fi
+DIAG_TXT=""
 INTERVAL="${INTERVAL:-15}"
 DUMPSYS="${DUMPSYS:-$(resolve_bin dumpsys)}"
 OUT="${OUT:-/sdcard/AndroidVPS/battery.json}"
@@ -133,6 +177,9 @@ num_or_null() { case "$1" in ''|*[!0-9.-]*) printf 'null' ;; *) printf '%s' "$1"
 bool() { [ "$1" = "1" ] && printf 'true' || printf 'false'; }
 
 ERR_TMP="${TMPDIR:-/data/local/tmp}/.antilock-err.$$"
+# Redirect stderr ke folder yang tidak ada = perintah tidak pernah jalan
+# dan exit 2 tanpa stderr. Fallback ke folder bersama yang pasti writable.
+[ -w "$(dirname "$ERR_TMP")" ] || ERR_TMP="$OUT_DIR/.antilock-err.$$"
 LAST_ERR_TXT=""
 run_cmd_q() { # diam: set LAST_ERR_TXT, return code asli
   "$@" >/dev/null 2>"$ERR_TMP"; RC=$?
@@ -149,23 +196,82 @@ record_error() { # $1 label, $2 stderr
 run_cmd() { run_cmd_q "$@" || { record_error "$*" "$LAST_ERR_TXT"; return 1; }; }
 # settings/device_config/svc wrapper app_process; gagal -> jalur native
 # cmd. Error hanya dicatat bila KEDUA jalur gagal (stderr dua-duanya).
+# Jalur terakhir: app_process langsung, lewati wrapper script yang
+# exit 2. CLASSPATH jar perintahnya, class persis isi wrapper Android.
+app_process_run() { # $1 jar $2 class, sisanya argumen
+  _jar="$1"; _cls="$2"; shift 2
+  _old_cp="$CLASSPATH"; CLASSPATH="$FRAMEWORK_DIR/$_jar"; export CLASSPATH
+  run_cmd_q "$BIN_APP_PROCESS" "$SYSTEM_BIN_DIR" "$_cls" "$@"; _rc=$?
+  CLASSPATH="$_old_cp"; export CLASSPATH
+  return $_rc
+}
 settings_put() {
   run_cmd_q "$BIN_SETTINGS" put global "$1" "$2" && return 0
   E1="$LAST_ERR_TXT"
   run_cmd_q "$BIN_CMD" settings put global "$1" "$2" && return 0
-  record_error "settings put global $1 $2" "settings: $E1 | cmd: $LAST_ERR_TXT"; return 1
+  E2="$LAST_ERR_TXT"
+  app_process_run settings.jar com.android.commands.settings.Settings put global "$1" "$2" && return 0
+  record_error "settings put global $1 $2" "settings: $E1 | cmd: $E2 | app_process: $LAST_ERR_TXT"; return 1
 }
 device_config_put() {
   run_cmd_q "$BIN_DEVICE_CONFIG" put "$1" "$2" "$3" && return 0
   E1="$LAST_ERR_TXT"
   run_cmd_q "$BIN_CMD" device_config put "$1" "$2" "$3" && return 0
-  record_error "device_config put $1 $2 $3" "device_config: $E1 | cmd: $LAST_ERR_TXT"; return 1
+  E2="$LAST_ERR_TXT"
+  app_process_run deviceconfig.jar com.android.commands.deviceconfig.DeviceConfig put "$1" "$2" "$3" && return 0
+  record_error "device_config put $1 $2 $3" "device_config: $E1 | cmd: $E2 | app_process: $LAST_ERR_TXT"; return 1
 }
 wifi_enable() {
   run_cmd_q "$BIN_SVC" wifi enable && return 0
   E1="$LAST_ERR_TXT"
   run_cmd_q "$BIN_CMD" wifi set-wifi-enabled enabled && return 0
-  record_error "svc wifi enable" "svc: $E1 | cmd: $LAST_ERR_TXT"; return 1
+  E2="$LAST_ERR_TXT"
+  app_process_run svc.jar com.android.commands.svc.Svc wifi enable && return 0
+  record_error "svc wifi enable" "svc: $E1 | cmd: $E2 | app_process: $LAST_ERR_TXT"; return 1
+}
+# cmd/am juga wrapper app_process: fallback class langsungnya.
+cmd_run() {
+  run_cmd_q "$BIN_CMD" "$@" && return 0
+  E1="$LAST_ERR_TXT"
+  app_process_run cmd.jar com.android.commands.cmd.Cmd "$@" && return 0
+  record_error "cmd $*" "cmd: $E1 | app_process: $LAST_ERR_TXT"; return 1
+}
+am_run() {
+  run_cmd_q "$BIN_AM" "$@" && return 0
+  E1="$LAST_ERR_TXT"
+  app_process_run am.jar com.android.commands.am.Am "$@" && return 0
+  record_error "am $*" "am: $E1 | app_process: $LAST_ERR_TXT"; return 1
+}
+# Get dengan rantai yang sama (stdout), untuk verifikasi + diagnosis.
+settings_get() {
+  V="$("$BIN_SETTINGS" get global "$1" 2>/dev/null)" && [ -n "$V" ] && { printf '%s' "$V"; return 0; }
+  V="$("$BIN_CMD" settings get global "$1" 2>/dev/null)" && [ -n "$V" ] && { printf '%s' "$V"; return 0; }
+  _old_cp="$CLASSPATH"; CLASSPATH="$FRAMEWORK_DIR/settings.jar"; export CLASSPATH
+  V="$("$BIN_APP_PROCESS" "$SYSTEM_BIN_DIR" com.android.commands.settings.Settings get global "$1" 2>/dev/null)"; _rc=$?
+  CLASSPATH="$_old_cp"; export CLASSPATH
+  [ $_rc -eq 0 ] && [ -n "$V" ] && { printf '%s' "$V"; return 0; }
+  return 1
+}
+device_config_get() {
+  V="$("$BIN_DEVICE_CONFIG" get "$1" "$2" 2>/dev/null)" && [ -n "$V" ] && { printf '%s' "$V"; return 0; }
+  V="$("$BIN_CMD" device_config get "$1" "$2" 2>/dev/null)" && [ -n "$V" ] && { printf '%s' "$V"; return 0; }
+  _old_cp="$CLASSPATH"; CLASSPATH="$FRAMEWORK_DIR/deviceconfig.jar"; export CLASSPATH
+  V="$("$BIN_APP_PROCESS" "$SYSTEM_BIN_DIR" com.android.commands.deviceconfig.DeviceConfig get "$1" "$2" 2>/dev/null)"; _rc=$?
+  CLASSPATH="$_old_cp"; export CLASSPATH
+  [ $_rc -eq 0 ] && [ -n "$V" ] && { printf '%s' "$V"; return 0; }
+  return 1
+}
+# Diagnosis sekali jalan: tampil di Termux + panel, biar exit 2
+# berikutnya ketahuan sebabnya, bukan tebakan.
+diagnose() {
+  D_ID="$(id 2>/dev/null)"
+  D_JAR="$(ls -l "$FRAMEWORK_DIR/settings.jar" 2>&1 | head -1)"
+  D_WSP="$(settings_get wifi_sleep_policy)"; D_RC=$?
+  echo "diagnosis: $D_ID"
+  echo "diagnosis: nsentered=$NSENTERED settings.jar: $D_JAR"
+  echo "diagnosis: BOOTCLASSPATH ${BOOTCLASSPATH:-KOSONG}"
+  echo "diagnosis: settings get global wifi_sleep_policy = ${D_WSP:-<gagal>} (exit $D_RC)"
+  DIAG_TXT="nsentered=$NSENTERED; $D_ID; settings.jar $D_JAR; BOOTCLASSPATH ${BOOTCLASSPATH:-KOSONG}; wifi_sleep_policy=${D_WSP:-gagal} exit $D_RC"
 }
 
 apply_antilock() {
@@ -197,9 +303,9 @@ apply_antilock() {
   [ "$DISABLE_DOZE" = "1" ] && run_cmd "$DUMPSYS" deviceidle disable
   for pkg in "$APK_PKG" "$TERMUX_PKG"; do
     run_cmd "$DUMPSYS" deviceidle whitelist "+$pkg"
-    run_cmd "$BIN_CMD" appops set "$pkg" RUN_IN_BACKGROUND allow
-    run_cmd "$BIN_CMD" appops set "$pkg" RUN_ANY_IN_BACKGROUND allow
-    run_cmd "$BIN_AM" set-standby-bucket "$pkg" active
+    cmd_run appops set "$pkg" RUN_IN_BACKGROUND allow
+    cmd_run appops set "$pkg" RUN_ANY_IN_BACKGROUND allow
+    am_run set-standby-bucket "$pkg" active
   done
   APPLIED=1
   LAST_ERRORS_JSON="[$ERR_ITEMS]"
@@ -210,23 +316,23 @@ antilock_json() {
   if [ "$ANTI_LOCK" != "1" ]; then printf 'null'; return; fi
   WL=0
   [ -r "$WAKE_LOCK_FILE" ] && grep -qw "$WAKE_NAME" "$WAKE_LOCK_FILE" 2>/dev/null && WL=1
-  WSP="$("$BIN_SETTINGS" get global wifi_sleep_policy 2>/dev/null)"; [ -n "$WSP" ] || WSP="$("$BIN_CMD" settings get global wifi_sleep_policy 2>/dev/null)"
+  WSP="$(settings_get wifi_sleep_policy)"
   WHITELIST="$($DUMPSYS deviceidle whitelist 2>/dev/null)"
   WL_APK=0; printf '%s\n' "$WHITELIST" | grep -q "$APK_PKG" && WL_APK=1
   WL_TMX=0; printf '%s\n' "$WHITELIST" | grep -q "$TERMUX_PKG" && WL_TMX=1
   APPOPS="$("$BIN_CMD" appops get "$APK_PKG" RUN_ANY_IN_BACKGROUND 2>/dev/null)"
   AO=0; printf '%s' "$APPOPS" | grep -qi allow && AO=1
   BUCKET="$("$BIN_AM" get-standby-bucket "$APK_PKG" 2>/dev/null | tr -d ' \n\r')"
-  PHANTOM="$("$BIN_DEVICE_CONFIG" get activity_manager max_phantom_processes 2>/dev/null | tr -d ' \n\r')"; [ -n "$PHANTOM" ] || PHANTOM="$("$BIN_CMD" device_config get activity_manager max_phantom_processes 2>/dev/null | tr -d ' \n\r')"
+  PHANTOM="$(device_config_get activity_manager max_phantom_processes | tr -d ' \n\r')"
   SCREEN="$($DUMPSYS power 2>/dev/null | sed -n 's/.*mWakefulness=\([A-Za-z]*\).*/\1/p' | head -1)"
-  printf '{"applied":%s,"wakeLock":%s,"wifiSleepPolicy":%s,"whitelistApk":%s,"whitelistTermux":%s,"appopsApk":%s,"standbyApk":%s,"phantomMax":%s,"dozeDisableTried":%s,"screen":%s,"errors":%s,"lastErrors":%s,"bins":{"settings":"%s","svc":"%s","cmd":"%s","dumpsys":"%s"}}' \
+  printf '{"applied":%s,"wakeLock":%s,"wifiSleepPolicy":%s,"whitelistApk":%s,"whitelistTermux":%s,"appopsApk":%s,"standbyApk":%s,"phantomMax":%s,"dozeDisableTried":%s,"screen":%s,"errors":%s,"lastErrors":%s,"nsentered":%s,"diag":"%s","bins":{"settings":"%s","svc":"%s","cmd":"%s","dumpsys":"%s"}}' \
     "$(bool "$APPLIED")" "$(bool "$WL")" "$(num_or_null "$WSP")" \
     "$(bool "$WL_APK")" "$(bool "$WL_TMX")" "$(bool "$AO")" \
     "$([ -n "$BUCKET" ] && printf '"%s"' "$(san "$BUCKET")" || printf 'null')" \
     "$([ -n "$PHANTOM" ] && printf '"%s"' "$(san "$PHANTOM")" || printf 'null')" \
     "$(bool "$DISABLE_DOZE")" \
     "$([ -n "$SCREEN" ] && printf '"%s"' "$(san "$SCREEN")" || printf 'null')" \
-    "$APPLY_ERRORS" "$LAST_ERRORS_JSON" \
+    "$APPLY_ERRORS" "$LAST_ERRORS_JSON" "$(bool "$NSENTERED")" "$(san "$DIAG_TXT" | cut -c1-500)" \
     "$(san "$BIN_SETTINGS")" "$(san "$BIN_SVC")" "$(san "$BIN_CMD")" "$(san "$DUMPSYS")"
 }
 
@@ -368,6 +474,7 @@ collect() {
   } > "$TMP" 2>/dev/null && mv -f "$TMP" "$OUT" 2>/dev/null
 }
 
+diagnose
 apply_antilock
 
 if [ "$1" = "--once" ]; then

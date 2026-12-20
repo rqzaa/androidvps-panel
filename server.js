@@ -8,7 +8,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const net = require('net');
-const PANEL_VERSION = '1.4.4';
+const PANEL_VERSION = '1.4.5';
 const { exec, execFile } = require('child_process');
 
 const PORT = parseInt(process.env.PANEL_PORT || '8091', 10);
@@ -1080,7 +1080,10 @@ function readBatteryHelper() {
     phantomMax: d.antilock.phantomMax ? String(d.antilock.phantomMax) : null,
     dozeDisableTried: !!d.antilock.dozeDisableTried,
     screen: d.antilock.screen ? String(d.antilock.screen) : null,
-    errors: num(d.antilock.errors) || 0 } : null;
+    errors: num(d.antilock.errors) || 0,
+    lastErrors: Array.isArray(d.antilock.lastErrors) ? d.antilock.lastErrors.slice(0, 12).map(x => String(x).slice(0, 300)) : [],
+    nsentered: !!d.antilock.nsentered,
+    diag: d.antilock.diag ? String(d.antilock.diag).slice(0, 500) : null } : null;
   const memory = d.memory && typeof d.memory === 'object' ? sanitizeMemory(d.memory) : null;
   const lastCommand = d.lastCommand && typeof d.lastCommand === 'object' ? {
     id: String(d.lastCommand.id || ''), action: String(d.lastCommand.action || ''),
@@ -3330,7 +3333,9 @@ async function antiLockLoad(){
     ' · appops background '+yn(a.appopsApk)+' · standby '+esc(a.standbyApk||'?')+
     '<br>Phantom max '+esc(a.phantomMax||'?')+(a.phantomMax==='2147483647'?' (killer off)':'')+
     ' · layar '+esc(a.screen||'?')+' · error apply '+a.errors+
-    ((a.lastErrors&&a.lastErrors.length)?'<br><span class="errtxt">'+a.lastErrors.map(esc).join('<br>')+'</span>':''):'<br>Helper versi lama, belum lapor anti-lock — update + jalankan ulang helper.')+
+    ' · namespace init '+yn(a.nsentered)+
+    ((a.lastErrors&&a.lastErrors.length)?'<br><span class="errtxt">'+a.lastErrors.map(esc).join('<br>')+'</span>':'')+
+    (a.diag?'<br><span class="sub">diagnosis: '+esc(a.diag)+'</span>':''):'<br>Helper versi lama, belum lapor anti-lock — update + jalankan ulang helper.')+
    '<br>Keepalive panel '+(d.keepaliveRunning?'jalan ✓':'MATI ✗ — nyalakan Keepalive anti-stop di atas');
  }catch(e){box.textContent='Gagal memuat status anti-lock: '+e.message}
 }
