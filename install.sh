@@ -7,6 +7,8 @@ SRC="$(cd "$(dirname "$0")" && pwd)"
 command -v node >/dev/null || { echo "Node belum ada. Install stack dulu dari aplikasi AndroidVPS."; exit 1; }
 mkdir -p "$DIR"
 if [ "$SRC/server.js" != "$DIR/server.js" ]; then cp "$SRC/server.js" "$DIR/server.js"; fi
+if [ -f "$SRC/keepalive.sh" ] && [ "$SRC/keepalive.sh" != "$DIR/keepalive.sh" ]; then cp "$SRC/keepalive.sh" "$DIR/keepalive.sh"; fi
+chmod +x "$DIR/keepalive.sh" 2>/dev/null || true
 
 cat > "$DIR/start.sh" <<'EOS'
 #!/bin/bash
@@ -35,6 +37,10 @@ bash "$DIR/stop.sh" >/dev/null 2>&1 || true
 sleep 1
 nohup bash "$DIR/start.sh" >/dev/null 2>&1 &
 sleep 2
+# keepalive anti-stop di dalam Debian (panel+cloudflared+nginx)
+if [ -f "$DIR/keepalive.sh" ]; then
+  nohup bash "$DIR/keepalive.sh" >/dev/null 2>&1 &
+fi
 
 echo "==============================================="
 echo "Panel jalan: http://127.0.0.1:8091"
@@ -50,4 +56,7 @@ echo "2. Tambah route/hostname, mis. panel.domainkamu -> http://localhost:8091"
 echo "3. Buka https://panel.domainkamu di browser PC, login pakai token di atas."
 echo "JANGAN bagikan token ini ke siapa pun."
 echo "Stop panel: bash ~/panel/stop.sh | Log: tail -f ~/panel/panel.log"
+echo "Keepalive jalan (cek panel/cloudflared/nginx tiap 30 detik)."
+echo "WAJIB anti-stop saat layar lock: aplikasi AndroidVPS -> Settings ->"
+echo "Battery optimization -> Request exemption, matikan battery saver, colok charger."
 echo "==============================================="

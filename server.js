@@ -8,7 +8,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const net = require('net');
-const PANEL_VERSION = '1.1.0';
+const PANEL_VERSION = '1.2.0';
 const { exec, execFile } = require('child_process');
 
 const PORT = parseInt(process.env.PANEL_PORT || '8091', 10);
@@ -102,6 +102,564 @@ async function tailFile(file, lines) {
     const all = buf.toString('utf8').split('\n');
     return all.slice(-lines - 1).join('\n');
   } finally { await fh.close(); }
+}
+
+
+/* ===== v1.2: paritas fitur APK sebisa Debian ===== */
+const https = require('https');
+const { spawn } = require('child_process');
+const PANEL_DIR = process.env.PANEL_DATA_DIR || __dirname;
+const PROJECTS_ROOT = process.env.PANEL_PROJECTS_ROOT || '/root/projects';
+const CRON_DIR = process.env.PANEL_CRON_DIR || '/etc/cron.d';
+const RESERVED_PORTS = [8080, 3000, 2222, 3306, 5432, 2019, PORT];
+function shQ(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
+function slugify(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48); }
+function readJsonFile(file, fallback) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return fallback; } }
+function writeJsonFile(file, obj) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(obj, null, 2)); fs.renameSync(tmp, file);
+}
+function httpProbe(port, timeoutMs) {
+  return new Promise(resolve => {
+    const t0 = Date.now();
+    const rq = http.get({ host: '127.0.0.1', port, path: '/', timeout: timeoutMs || 1500 }, rs => { rs.resume(); resolve({ code: rs.statusCode, ms: Date.now() - t0 }); });
+    rq.on('timeout', () => { rq.destroy(); resolve({ code: 0, ms: null }); });
+    rq.on('error', () => resolve({ code: 0, ms: null }));
+  });
+}
+async function duBytes(dir) {
+  const r = await run('du -sb ' + shQ(dir) + ' 2>/dev/null | cut -f1', { timeout: 15000 });
+  const n = parseInt(r.out.trim(), 10); return isNaN(n) ? null : n;
+}
+function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return false; } }
+
+/* ----- Projects (manifest panel, format field sama APK) ----- */
+const projManifestFile = () => path.join(PANEL_DIR, 'projects.json');
+function loadManifest() { const m = readJsonFile(projManifestFile(), []); return Array.isArray(m) ? m : []; }
+function saveManifest(list) { writeJsonFile(projManifestFile(), list); }
+function projPidFile(slug) { return path.join(PANEL_DIR, 'run', slug + '.pid'); }
+function projLogFile(slug) { return path.join(PANEL_DIR, 'logs', slug + '.log'); }
+function projRunning(p) {
+  try { const pid = parseInt(fs.readFileSync(projPidFile(p.slug), 'utf8'), 10); return pid && pidAlive(pid) ? pid : 0; }
+  catch (e) { return 0; }
+}
+function detectType(dir) {
+  try {
+    if (fs.existsSync(path.join(dir, 'package.json'))) return 'node';
+    if (fs.existsSync(path.join(dir, 'composer.json')) || fs.existsSync(path.join(dir, 'index.php')) ||
+        fs.existsSync(path.join(dir, 'public/index.php'))) return 'php';
+    if (fs.existsSync(path.join(dir, 'go.mod'))) return 'go';
+    if (fs.existsSync(path.join(dir, 'requirements.txt')) || fs.existsSync(path.join(dir, 'app.py')) ||
+        fs.existsSync(path.join(dir, 'main.py'))) return 'python';
+    if (fs.existsSync(path.join(dir, 'index.html'))) return 'static';
+  } catch (e) {}
+  return 'static';
+}
+function defaultCommand(runtime, port) {
+  return { node: 'node server.js', python: 'python3 app.py', go: 'go run .', worker: '',
+    php: 'php -S 0.0.0.0:{port} -t {webroot}', static: '' }[runtime] || '';
+}
+function starterFiles(dir, runtime, name) {
+  fs.mkdirSync(dir, { recursive: true });
+  const put = (f, c) => { const fp = path.join(dir, f); if (!fs.existsSync(fp)) { fs.mkdirSync(path.dirname(fp), { recursive: true }); fs.writeFileSync(fp, c); } };
+  if (runtime === 'node') {
+    put('package.json', JSON.stringify({ name: slugify(name), version: '1.0.0', main: 'server.js', scripts: { start: 'node server.js' } }, null, 2));
+    put('server.js', "const http=require('http');const port=process.env.PORT||3000;\nhttp.createServer((req,res)=>{res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({app:'" + slugify(name) + "',ok:true}))}).listen(port,'0.0.0.0',()=>console.log('jalan di '+port));\n");
+  } else if (runtime === 'python') {
+    put('app.py', "import os\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\nclass H(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200); self.send_header('Content-Type','text/plain'); self.end_headers()\n        self.wfile.write(b'halo dari " + slugify(name) + "')\nHTTPServer(('0.0.0.0', int(os.environ.get('PORT','8000'))), H).serve_forever()\n");
+  } else if (runtime === 'go') {
+    put('go.mod', 'module ' + slugify(name) + '\n\ngo 1.22\n');
+    put('main.go', 'package main\n\nimport ("fmt";"net/http";"os")\nfunc main(){port:=os.Getenv("PORT");if port==""{port="8081"}\nhttp.HandleFunc("/",func(w http.ResponseWriter,r *http.Request){fmt.Fprintln(w,"halo dari ' + slugify(name) + '")})\nhttp.ListenAndServe("0.0.0.0:"+port,nil)}\n');
+  } else if (runtime === 'php') {
+    put('public/index.php', "<?php echo 'halo dari " + slugify(name) + " · PHP ' . PHP_VERSION;\n");
+  } else if (runtime === 'static') {
+    put('index.html', '<!doctype html><html lang="id"><meta charset="utf-8"><title>' + name + '</title><body style="font-family:system-ui;background:#0B0C0E;color:#F2F4F7;padding:40px"><h1>' + name + '</h1><p>Static site jalan dari AndroidVPS Panel.</p></body></html>\n');
+  } else if (runtime === 'worker') {
+    put('worker.sh', '#!/bin/sh\necho "worker ' + slugify(name) + ' jalan"\nwhile true; do sleep 60; done\n');
+  }
+}
+function vhostText(p) {
+  const root = path.join(p.path, p.webRoot && p.webRoot !== '.' ? p.webRoot : '');
+  if (p.runtime === 'php') return 'server {\n    listen ' + p.port + ';\n    server_name _;\n    root ' + root + ';\n    index index.php index.html;\n    location / { try_files $uri $uri/ /index.php?$query_string; }\n    location ~ \\.php$ {\n        include fastcgi_params;\n        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n        fastcgi_pass unix:/run/php/php-fpm.sock;\n    }\n}\n';
+  return 'server {\n    listen ' + p.port + ';\n    server_name _;\n    root ' + root + ';\n    index index.html;\n    location / { try_files $uri $uri/ =404; }\n}\n';
+}
+async function projectList(withDisk) {
+  const manifest = loadManifest();
+  const byPath = new Map(manifest.map(p => [p.path, Object.assign({}, p, { source: 'panel' })]));
+  const roots = [PROJECTS_ROOT, '/mnt/projects', '/var/www'];
+  for (const root of roots) {
+    let names = []; try { names = fs.readdirSync(root); } catch (e) { continue; }
+    for (const name of names) {
+      if (name.startsWith('.') || name === 'node_modules' || name === 'panel' || name === 'html') continue;
+      const full = path.join(root, name);
+      try { if (!fs.statSync(full).isDirectory()) continue; } catch (e) { continue; }
+      if (byPath.has(full)) continue;
+      byPath.set(full, { id: 'detected:' + full, name, slug: slugify(name), runtime: detectType(full),
+        version: '', path: full, webRoot: fs.existsSync(path.join(full, 'public/index.php')) ? 'public' : '.',
+        command: '', port: 0, mode: 'direct', enabled: false, gitUrl: '', storage: root === '/mnt/projects' ? 'shared' : 'internal', source: 'detected' });
+    }
+  }
+  const items = [];
+  for (const p of byPath.values()) {
+    const pid = projRunning(p);
+    const health = p.port ? await httpProbe(p.port, 900) : { code: 0, ms: null };
+    items.push(Object.assign({}, p, { running: !!pid, pid: pid || null,
+      health: p.port ? health : null, disk: withDisk ? await duBytes(p.path) : null,
+      exists: fs.existsSync(p.path) }));
+  }
+  items.sort((a, b) => a.name.localeCompare(b.name));
+  return items;
+}
+function nextFreePort(manifest) {
+  const used = new Set(manifest.map(p => p.port).concat(RESERVED_PORTS));
+  for (let port = 8081; port < 65535; port++) if (!used.has(port)) return port;
+  return 0;
+}
+async function startProject(p) {
+  if (projRunning(p)) return { ok: true, note: 'sudah jalan' };
+  fs.mkdirSync(path.join(PANEL_DIR, 'run'), { recursive: true });
+  fs.mkdirSync(path.join(PANEL_DIR, 'logs'), { recursive: true });
+  fs.mkdirSync(path.join(PANEL_DIR, 'vhosts'), { recursive: true });
+  const webroot = path.join(p.path, p.webRoot && p.webRoot !== '.' ? p.webRoot : '');
+  let cmd = (p.command || defaultCommand(p.runtime, p.port))
+    .replace(/\{port\}/g, String(p.port)).replace(/\{host\}/g, '0.0.0.0').replace(/\{webroot\}/g, webroot);
+  let note = '';
+  if (p.runtime === 'static' || p.runtime === 'php') {
+    const vhost = vhostText(p);
+    fs.writeFileSync(path.join(PANEL_DIR, 'vhosts', 'avps-' + p.slug + '.conf'), vhost);
+    note = 'vhost ditulis ke ~/panel/vhosts/avps-' + p.slug + '.conf';
+    try {
+      if (fs.existsSync('/etc/nginx/conf.d') && fs.existsSync('/usr/sbin/nginx')) {
+        fs.writeFileSync('/etc/nginx/conf.d/avps-' + p.slug + '.conf', vhost);
+        const t = await run('nginx -t 2>&1 && nginx -s reload 2>&1', { timeout: 15000, shell: '/bin/bash' });
+        note += '; nginx: ' + (t.err ? 'reload gagal, panel tetap jalan via proses langsung' : 'vhost aktif + reload OK');
+      }
+    } catch (e) { note += '; nginx vhost tidak ditulis (' + e.message + ')'; }
+    if (!cmd) cmd = p.runtime === 'php'
+      ? 'php -S 0.0.0.0:' + p.port + ' -t ' + shQ(webroot)
+      : 'python3 -m http.server ' + p.port + ' --bind 0.0.0.0 --directory ' + shQ(webroot);
+  }
+  if (!cmd) return { error: 'command kosong, isi command dulu di Edit' };
+  const logFd = fs.openSync(projLogFile(p.slug), 'a');
+  const child = spawn('/bin/sh', ['-c', cmd], { cwd: p.path, detached: true,
+    env: Object.assign({}, process.env, { PORT: String(p.port), HOST: '0.0.0.0', NODE_ENV: 'production' }),
+    stdio: ['ignore', logFd, logFd] });
+  child.unref(); fs.closeSync(logFd);
+  fs.writeFileSync(projPidFile(p.slug), String(child.pid));
+  return { ok: true, pid: child.pid, note };
+}
+function stopProject(p) {
+  const pid = projRunning(p);
+  if (pid) { try { process.kill(-pid, 'SIGTERM'); } catch (e) { try { process.kill(pid, 'SIGTERM'); } catch (e2) {} } }
+  try { fs.unlinkSync(projPidFile(p.slug)); } catch (e) {}
+  return { ok: true, wasRunning: !!pid };
+}
+
+/* ----- Schedules (cron panel + baca job APK) ----- */
+const schedFile = () => path.join(PANEL_DIR, 'schedules.json');
+function loadSchedules() { const s = readJsonFile(schedFile(), []); return Array.isArray(s) ? s : []; }
+function validCronField(f, min, max) {
+  return f.split(',').every(part => {
+    const m = /^(\*|\d+(?:-\d+)?)(?:\/(\d+))?$/.exec(part); if (!m) return false;
+    if (m[2] && parseInt(m[2], 10) < 1) return false;
+    if (m[1] === '*') return true;
+    return m[1].split('-').every(n => { const v = parseInt(n, 10); return v >= min && v <= max; });
+  });
+}
+function validCron(s) {
+  const f = String(s || '').trim().split(/\s+/); if (f.length !== 5) return false;
+  return validCronField(f[0], 0, 59) && validCronField(f[1], 0, 23) && validCronField(f[2], 1, 31) &&
+    validCronField(f[3], 1, 12) && validCronField(f[4], 0, 7);
+}
+function syncCronFiles(jobs) {
+  let synced = false, note = '';
+  try {
+    fs.mkdirSync(CRON_DIR, { recursive: true });
+    fs.mkdirSync(path.join(PANEL_DIR, 'jobs'), { recursive: true });
+    fs.mkdirSync(path.join(PANEL_DIR, 'logs', 'jobs'), { recursive: true });
+    const keep = new Set();
+    for (const j of jobs) {
+      const script = path.join(PANEL_DIR, 'jobs', 'panel-' + j.id + '.sh');
+      fs.writeFileSync(script,
+        '#!/bin/sh\ncd ' + shQ(j.cwd || '/root') + ' 2>/dev/null || cd /root\n' +
+        'echo "== cron $(date -Is 2>/dev/null || date)" >> ' + shQ(path.join(PANEL_DIR, 'logs', 'jobs', j.id + '.log')) + '\n' +
+        '{ ' + j.command + ' ; } >> ' + shQ(path.join(PANEL_DIR, 'logs', 'jobs', j.id + '.log')) + ' 2>&1\n');
+      fs.chmodSync(script, 0o755);
+      if (j.enabled) {
+        keep.add('avps-panel-' + j.id);
+        fs.writeFileSync(path.join(CRON_DIR, 'avps-panel-' + j.id),
+          '# AndroidVPS Panel job: ' + j.name.replace(/\n/g, ' ') + '\n' + j.schedule + ' root /bin/sh ' + script + '\n');
+      }
+    }
+    for (const f of fs.readdirSync(CRON_DIR)) {
+      if (f.startsWith('avps-panel-') && !keep.has(f)) fs.unlinkSync(path.join(CRON_DIR, f));
+    }
+    synced = true;
+  } catch (e) { note = 'file cron tidak bisa ditulis (' + e.message + '), job tersimpan di panel saja'; }
+  return { synced, note };
+}
+function apkCronJobs() {
+  const out = [];
+  try {
+    for (const f of fs.readdirSync(CRON_DIR)) {
+      if (!f.startsWith('avps-') || f.startsWith('avps-panel-')) continue;
+      try {
+        const txt = fs.readFileSync(path.join(CRON_DIR, f), 'utf8');
+        const line = txt.split('\n').find(l => l.trim() && !l.startsWith('#')) || '';
+        out.push({ id: f, name: f, schedule: line.split(/\s+/).slice(0, 5).join(' '), source: 'apk' });
+      } catch (e) {}
+    }
+  } catch (e) {}
+  return out;
+}
+
+/* ----- Databases ----- */
+const DB_NAME_RE = /^[A-Za-z0-9_]{1,64}$/;
+async function mariaQuery(sql) {
+  const cnf = '/root/.avps/mariadb.cnf';
+  const base = fs.existsSync(cnf) ? 'mariadb --defaults-extra-file=' + cnf + ' -N -B'
+    : 'mariadb -u root -N -B';
+  const r = await run(base + ' -e ' + shQ(sql) + ' 2>&1', { timeout: 15000, shell: '/bin/bash' });
+  return r;
+}
+async function pgQuery(sql) {
+  const env = Object.assign({}, process.env);
+  if (fs.existsSync('/root/.pgpass')) env.PGPASSFILE = '/root/.pgpass';
+  const r = await run('psql -h 127.0.0.1 -U avps -d postgres -t -A -F "|" -c ' + shQ(sql) + ' 2>&1',
+    { timeout: 15000, shell: '/bin/bash', env });
+  return r;
+}
+async function databasesInfo() {
+  const mariaBin = fs.existsSync('/usr/sbin/mariadbd') || fs.existsSync('/usr/sbin/mysqld');
+  const pgBin = fs.existsSync('/usr/lib/postgresql');
+  const out = { mariadb: { installed: mariaBin, up: false, databases: [], users: [], error: '' },
+                postgresql: { installed: pgBin, up: false, databases: [], users: [], error: '' } };
+  if (mariaBin) {
+    const r = await mariaQuery('SHOW DATABASES;');
+    if (!r.err) { out.mariadb.up = true; out.mariadb.databases = r.out.split('\n').map(s => s.trim()).filter(Boolean)
+      .filter(d => !['information_schema', 'performance_schema', 'mysql', 'sys'].includes(d));
+      const u = await mariaQuery('SELECT User, Host FROM mysql.user;');
+      if (!u.err) out.mariadb.users = u.out.split('\n').map(s => s.trim()).filter(Boolean);
+    } else out.mariadb.error = 'MariaDB tidak merespons (mati atau kredensial admin tidak terbaca). Nyalakan dari aplikasi.';
+  }
+  if (pgBin) {
+    const r = await pgQuery("SELECT datname FROM pg_database WHERE datistemplate=false;");
+    if (!r.err) { out.postgresql.up = true; out.postgresql.databases = r.out.split('\n').map(s => s.trim()).filter(Boolean);
+      const u = await pgQuery('SELECT rolname FROM pg_roles WHERE rolcanlogin;');
+      if (!u.err) out.postgresql.users = u.out.split('\n').map(s => s.trim()).filter(Boolean);
+    } else out.postgresql.error = 'PostgreSQL tidak merespons (mati atau kredensial avps tidak terbaca). Nyalakan dari aplikasi.';
+  }
+  return out;
+}
+
+/* ----- Runtimes ----- */
+async function runtimesInfo() {
+  const items = [];
+  const add = (name, version, where) => items.push({ name, version: version || '', path: where || '', installed: !!version });
+  const ver = async (cmd, re) => { const r = await run(cmd + ' 2>&1 | head -2', { timeout: 6000, shell: '/bin/bash' });
+    const m = re.exec(r.out); return m ? m[1] : ''; };
+  // PHP multi versi
+  let phpVers = [];
+  try { phpVers = fs.readdirSync('/etc/php').filter(d => /^\d+\.\d+$/.test(d)).sort(); } catch (e) {}
+  if (!phpVers.length && fs.existsSync('/usr/bin/php')) phpVers = [await ver('php -v', /PHP ([\d.]+)/) || '?'];
+  for (const v of phpVers) add('PHP ' + v, v, '/usr/sbin/php-fpm' + v);
+  if (!phpVers.length) add('PHP', '', '');
+  add('Composer', await ver('composer --version', /Composer version ([\d.]+)/), '/usr/local/bin/composer');
+  // Node nvm + standalone
+  let nodeVers = [];
+  try { nodeVers = fs.readdirSync('/root/.nvm/versions/node').sort(); } catch (e) {}
+  for (const v of nodeVers) add('Node ' + v.replace(/^v/, ''), v, '/root/.nvm/versions/node/' + v);
+  if (!nodeVers.length) add('Node', await ver('node -v', /(v[\d.]+)/), '/usr/local/bin/node');
+  add('PM2', await ver('pm2 -v', /([\d.]+)/), '');
+  let goVers = [];
+  try { goVers = fs.readdirSync('/root/.gvm/versions').sort(); } catch (e) {}
+  for (const v of goVers) add('Go ' + v.replace(/^go/, ''), v, '/root/.gvm/versions/' + v);
+  if (!goVers.length) add('Go', await ver('go version', /go([\d.]+)/), '');
+  add('Python', await ver('python3 --version', /Python ([\d.]+)/), '/usr/bin/python3');
+  add('uv', await ver('uv --version', /uv ([\d.]+)/), '/root/.local/bin/uv');
+  add('nginx', await ver('nginx -v', /nginx\/([\d.]+)/), '/usr/sbin/nginx');
+  add('Caddy', await ver('caddy version', /v?([\d.]+)/), '/usr/local/bin/caddy');
+  add('MariaDB', await ver('mariadbd --version', /Ver ([\d.]+)/), '/usr/sbin/mariadbd');
+  let pgVers = [];
+  try { pgVers = fs.readdirSync('/usr/lib/postgresql').sort(); } catch (e) {}
+  add('PostgreSQL', pgVers.join(', '), '/usr/lib/postgresql');
+  add('OpenSSH', fs.existsSync('/usr/sbin/sshd') ? (await ver('/usr/sbin/sshd -V', /OpenSSH[_ ]([\d.]+)/) || 'terpasang') : '', '/usr/sbin/sshd');
+  add('Supervisor', await ver('supervisord --version', /([\d.]+)/), '/usr/bin/supervisord');
+  add('cron', fs.existsSync('/usr/sbin/cron') ? 'terpasang' : '', '/usr/sbin/cron');
+  add('SQLite', await ver('sqlite3 --version', /([\d.]+)/), '');
+  add('Git', await ver('git --version', /git version ([\d.]+)/), '');
+  return items;
+}
+
+/* ----- Tunnel routes lokal ----- */
+function tunnelRoutes() {
+  const routes = [];
+  for (const cf of ['/root/.cloudflared/config.yml', '/etc/cloudflared/config.yml']) {
+    try {
+      const txt = fs.readFileSync(cf, 'utf8'); let host = null;
+      for (const line of txt.split('\n')) {
+        const h = /hostname:\s*(\S+)/.exec(line); if (h) host = h[1];
+        const s = /service:\s*(\S+)/.exec(line);
+        if (s) { routes.push({ hostname: host || '(catch-all)', service: s[1], source: cf }); host = null; }
+      }
+    } catch (e) {}
+  }
+  for (const dir of ['/etc/nginx/conf.d', path.join(PANEL_DIR, 'vhosts')]) {
+    try {
+      for (const f of fs.readdirSync(dir)) {
+        if (!f.startsWith('avps-') || !f.endsWith('.conf')) continue;
+        const txt = fs.readFileSync(path.join(dir, f), 'utf8');
+        const listen = /listen\s+(\d+)/.exec(txt); const root = /root\s+([^;]+);/.exec(txt);
+        routes.push({ hostname: f.replace(/^avps-|\.conf$/g, '') + ' (vhost lokal)',
+          service: 'http://127.0.0.1:' + (listen ? listen[1] : '?') + (root ? ' → ' + root[1].trim() : ''), source: dir });
+      }
+    } catch (e) {}
+  }
+  return routes;
+}
+
+
+/* ----- Tunnel connector token (panel-managed) ----- */
+const tunnelTokenFile = () => path.join(PANEL_DIR, '.tunnel-token');
+const tunnelPidFile = () => path.join(PANEL_DIR, 'run', 'cloudflared.pid');
+const tunnelLogFile = () => path.join(PANEL_DIR, 'logs', 'cloudflared.log');
+const tunnelRoutesFile = () => path.join(PANEL_DIR, 'tunnel-routes.json');
+function findCloudflared() {
+  if (process.env.PANEL_CLOUDFLARED) return fs.existsSync(process.env.PANEL_CLOUDFLARED) ? process.env.PANEL_CLOUDFLARED : '';
+  const cands = [path.join(PANEL_DIR, 'bin', 'cloudflared'),
+    '/usr/local/bin/cloudflared', '/usr/bin/cloudflared', '/root/.local/bin/cloudflared'];
+  for (const c of cands) if (c && fs.existsSync(c)) return c;
+  return '';
+}
+function tunnelPid() {
+  try { const pid = parseInt(fs.readFileSync(tunnelPidFile(), 'utf8'), 10);
+    return pid && pidAlive(pid) ? pid : 0; } catch (e) { return 0; }
+}
+async function tunnelStatus() {
+  const bin = findCloudflared();
+  const pid = tunnelPid();
+  const ps = await run('ps aux 2>/dev/null | grep [c]loudflared');
+  const external = !!ps.out.trim() && !pid;
+  let version = '';
+  if (bin) { const r = await run(shQ(bin) + ' --version 2>&1 | head -1', { timeout: 6000, shell: '/bin/bash' });
+    version = r.out.trim().slice(0, 80); }
+  return { tokenSaved: fs.existsSync(tunnelTokenFile()), binary: bin || null, version,
+    managedPid: pid || null, running: !!pid || external, external,
+    arch: os.arch() };
+}
+function redactSecrets(text) {
+  let out = String(text || '');
+  if (TOKEN) out = out.split(TOKEN).join('[token disembunyikan]');
+  try { const tt = fs.readFileSync(tunnelTokenFile(), 'utf8').trim();
+    if (tt) out = out.split(tt).join('[token disembunyikan]'); } catch (e) {}
+  return out.replace(/Token login: \S+/g, 'Token login: [token disembunyikan]');
+}
+function startTunnel() {
+  if (tunnelPid()) return { ok: true, note: 'cloudflared panel sudah jalan' };
+  const bin = findCloudflared();
+  if (!bin) return { error: 'binary cloudflared belum ada — tap Install cloudflared dulu' };
+  let token = '';
+  try { token = fs.readFileSync(tunnelTokenFile(), 'utf8').trim(); } catch (e) {}
+  if (!token) return { error: 'token connector belum disimpan' };
+  fs.mkdirSync(path.join(PANEL_DIR, 'run'), { recursive: true });
+  fs.mkdirSync(path.join(PANEL_DIR, 'logs'), { recursive: true });
+  const logFd = fs.openSync(tunnelLogFile(), 'a');
+  const child = spawn(bin, ['tunnel', '--no-autoupdate', 'run', '--token', token],
+    { detached: true, stdio: ['ignore', logFd, logFd] });
+  child.unref(); fs.closeSync(logFd);
+  fs.writeFileSync(tunnelPidFile(), String(child.pid));
+  return { ok: true, pid: child.pid };
+}
+function stopTunnel() {
+  const pid = tunnelPid();
+  if (pid) { try { process.kill(pid, 'SIGTERM'); } catch (e) {} }
+  try { fs.unlinkSync(tunnelPidFile()); } catch (e) {}
+  return { ok: true, wasRunning: !!pid };
+}
+function installCloudflared() {
+  return new Promise(resolve => {
+    const archMap = { arm64: 'arm64', x64: 'amd64', arm: 'arm' };
+    const arch = archMap[os.arch()];
+    if (!arch) return resolve({ error: 'arch tidak didukung: ' + os.arch() });
+    const binDir = path.join(PANEL_DIR, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const dest = path.join(binDir, 'cloudflared');
+    const tmp = dest + '.download';
+    const url = 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-' + arch;
+    const get = (u, hops) => {
+      https.get(u, { headers: { 'User-Agent': 'androidvps-panel' }, timeout: 30000 }, rs => {
+        if ([301, 302, 307, 308].includes(rs.statusCode) && rs.headers.location && hops < 6) {
+          rs.resume(); return get(rs.headers.location, hops + 1);
+        }
+        if (rs.statusCode !== 200) { rs.resume(); return resolve({ error: 'download gagal HTTP ' + rs.statusCode }); }
+        const ws = fs.createWriteStream(tmp);
+        rs.pipe(ws);
+        ws.on('finish', async () => {
+          try {
+            fs.renameSync(tmp, dest); fs.chmodSync(dest, 0o755);
+            const r = await run(shQ(dest) + ' --version 2>&1 | head -1', { timeout: 10000, shell: '/bin/bash' });
+            if (r.err) return resolve({ error: 'binary terdownload tapi --version gagal: ' + r.out.trim().slice(0, 200) });
+            resolve({ ok: true, version: r.out.trim(), path: dest });
+          } catch (e) { resolve({ error: e.message }); }
+        });
+        ws.on('error', e => resolve({ error: e.message }));
+      }).on('error', e => resolve({ error: 'download gagal: ' + e.message }))
+        .on('timeout', function () { this.destroy(); resolve({ error: 'download timeout' }); });
+    };
+    get(url, 0);
+  });
+}
+
+
+/* ----- Status HP: baterai, sinyal, suhu (sysfs, cache 5s) ----- */
+let phoneCache = { at: 0, data: null };
+let netPrev = null, pingCache = { at: 0, ms: null };
+function sysRead(file) { try { return fs.readFileSync(file, 'utf8').trim(); } catch (e) { return null; } }
+async function phoneStatus() {
+  if (Date.now() - phoneCache.at < 5000 && phoneCache.data) return phoneCache.data;
+  let battery = null;
+  try {
+    for (const name of fs.readdirSync('/sys/class/power_supply')) {
+      const base = '/sys/class/power_supply/' + name;
+      const cap = sysRead(base + '/capacity');
+      if (cap == null) continue;
+      const tempRaw = sysRead(base + '/temp');
+      const voltRaw = sysRead(base + '/voltage_now');
+      const currRaw = sysRead(base + '/current_now');
+      battery = { name, percent: parseInt(cap, 10), status: sysRead(base + '/status') || '',
+        tempC: tempRaw != null ? Math.round(parseInt(tempRaw, 10) / 10) / 10 : null,
+        voltageV: voltRaw != null ? Math.round(parseInt(voltRaw, 10) / 10000) / 100 : null,
+        currentMa: currRaw != null ? Math.round(parseInt(currRaw, 10) / 1000) : null };
+      break;
+    }
+  } catch (e) {}
+  let cpuTempC = null;
+  try {
+    for (const name of fs.readdirSync('/sys/class/thermal')) {
+      if (!name.startsWith('thermal_zone')) continue;
+      const t = sysRead('/sys/class/thermal/' + name + '/temp');
+      if (t != null) { const v = parseInt(t, 10); cpuTempC = v > 1000 ? Math.round(v / 100) / 10 : v; break; }
+    }
+  } catch (e) {}
+  const ifaces = [];
+  const ni = os.networkInterfaces();
+  for (const [name, addrs] of Object.entries(ni)) {
+    for (const a of addrs || []) if (a.family === 'IPv4' && !a.internal) ifaces.push({ name, ip: a.address });
+  }
+  let wireless = null;
+  try {
+    const lines = fs.readFileSync('/proc/net/wireless', 'utf8').split('\n').slice(2).filter(Boolean);
+    if (lines.length) {
+      const p = lines[0].trim().split(/\s+/);
+      wireless = { iface: p[0].replace(':', ''), linkQuality: parseFloat(p[2]), levelDbm: parseFloat(p[3]) };
+    }
+  } catch (e) {}
+  let throughput = null;
+  try {
+    let rx = 0, tx = 0;
+    for (const line of fs.readFileSync('/proc/net/dev', 'utf8').split('\n').slice(2)) {
+      const m = /^\s*(\w+):\s*(\d+)(?:\s+\d+){7}\s+(\d+)/.exec(line);
+      if (m && m[1] !== 'lo') { rx += parseInt(m[2], 10); tx += parseInt(m[3], 10); }
+    }
+    const now = Date.now();
+    if (netPrev && now > netPrev.at) {
+      const dt = (now - netPrev.at) / 1000;
+      throughput = { downKBs: Math.max(0, Math.round((rx - netPrev.rx) / dt / 102.4) / 10),
+        upKBs: Math.max(0, Math.round((tx - netPrev.tx) / dt / 102.4) / 10),
+        totalRx: rx, totalTx: tx };
+    }
+    netPrev = { rx, tx, at: now };
+  } catch (e) {}
+  if (Date.now() - pingCache.at > 30000) {
+    pingCache.at = Date.now();
+    const t0 = Date.now();
+    pingCache.ms = await new Promise(resolve => {
+      const s = net.connect({ host: '1.1.1.1', port: 443, timeout: 2000 });
+      s.on('connect', () => { s.destroy(); resolve(Date.now() - t0); });
+      s.on('timeout', () => { s.destroy(); resolve(null); });
+      s.on('error', () => resolve(null));
+    });
+  }
+  const root = await suPhone().catch(() => null);
+  const data = { battery: (root && root.battery) || battery, cpuTempC, ifaces, wireless,
+    throughput, pingMs: pingCache.ms, rootDetected: !!androidSu(),
+    signal: root ? root.signal : null, wifi: root ? root.wifi : null };
+  phoneCache = { at: Date.now(), data };
+  return data;
+}
+function keepalivePid() {
+  try { const pid = parseInt(fs.readFileSync(path.join(PANEL_DIR, 'run', 'keepalive.pid'), 'utf8'), 10);
+    return pid && pidAlive(pid) ? pid : 0; } catch (e) { return 0; }
+}
+
+
+/* ----- Root opsional (HP root+custom ROM): deteksi, jangan asumsi ----- */
+const APK_PACKAGE = 'com.karuhundeveloper.androidvps';
+function androidSu() {
+  for (const c of ['/system/bin/su', '/system/xbin/su', '/data/adb/magisk/su', '/sbin/su']) {
+    try { fs.accessSync(c, fs.constants.X_OK); return c; } catch (e) {}
+  }
+  return null;
+}
+let suCache = { at: 0, data: null };
+async function suPhone() {
+  const su = androidSu();
+  if (!su) return null;
+  if (Date.now() - suCache.at < 10000) return suCache.data;
+  suCache.at = Date.now();
+  const run = cmd => execP(su, ['-c', cmd], 6000).then(r => r.out).catch(() => '');
+  const [batt, tel, wifi] = await Promise.all([
+    run('dumpsys battery'), run('dumpsys telephony.registry'), run('dumpsys wifi')]);
+  const grab = (txt, re) => { const m = re.exec(txt || ''); return m ? m[1] : null; };
+  const level = grab(batt, /level:\s*(\d+)/);
+  const statusCode = grab(batt, /status:\s*(\d+)/);
+  const temp = grab(batt, /temperature:\s*(\d+)/);
+  const volt = grab(batt, /voltage:\s*(\d+)/);
+  const dbm = grab(tel, /mSignalStrength=.*?(-?\d+)\s*dBm/) || grab(tel, /SignalStrength.*?(-?\d+)\s*dBm/);
+  const asu = grab(tel, /asu=(\d+)/i);
+  const ssid = grab(wifi, /SSID:\s*"?([^",\n]+)/);
+  const rssi = grab(wifi, /RSSI:\s*(-?\d+)/);
+  const statusMap = { 1: 'Unknown', 2: 'Charging', 3: 'Discharging', 4: 'Not charging', 5: 'Full' };
+  suCache.data = {
+    battery: level != null ? { name: 'android-root', percent: parseInt(level, 10),
+      status: statusMap[statusCode] || '', tempC: temp ? parseInt(temp, 10) / 10 : null,
+      voltageV: volt ? Math.round(parseInt(volt, 10) / 10) / 100 : null, currentMa: null, viaRoot: true } : null,
+    signal: (dbm || asu) ? { dbm: dbm ? parseInt(dbm, 10) : null, asu: asu ? parseInt(asu, 10) : null } : null,
+    wifi: (ssid || rssi) ? { ssid: ssid || null, rssi: rssi ? parseInt(rssi, 10) : null } : null,
+  };
+  return suCache.data;
+}
+function rootModeOn() { return fs.existsSync(path.join(PANEL_DIR, '.root-mode')); }
+/* ----- Sync state APK di filesystem Debian bersama ----- */
+function syncState() {
+  const paths = [path.join(os.homedir(), '.avps'), '/root/.avps', '/etc/supervisor/conf.d',
+    PROJECTS_ROOT, '/mnt/projects', '/var/www'];
+  let latest = 0; const found = [];
+  for (const p of paths) {
+    try { const st = fs.statSync(p); found.push(p); if (st.mtimeMs > latest) latest = st.mtimeMs; } catch (e) {}
+  }
+  return { sharedPaths: found, mtime: latest || null };
+}
+/* ----- SSE realtime ----- */
+const sseClients = new Set();
+function sseSend(res, event, data) {
+  try { res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n'); } catch (e) {}
+}
+async function liveStats() {
+  const total = os.totalmem(), free = os.freemem();
+  let disk = null;
+  try { const r = await execP('df', ['-k', '/'], 3000);
+    const parts = r.out.trim().split('\n').pop().split(/\s+/);
+    disk = { total: parseInt(parts[1], 10) * 1024, used: parseInt(parts[2], 10) * 1024 }; } catch (e) {}
+  return { load: os.loadavg().map(x => Math.round(x * 100) / 100),
+    ramUsed: total - free, ramTotal: total, disk, phone: await phoneStatus(), ts: Date.now() };
+}
+async function liveStatus() {
+  const projects = await listProjects().catch(() => []);
+  const tf = await tunnelFull().catch(() => ({}));
+  return { projectsRunning: projects.filter(x => x.running).length, projectsTotal: projects.length,
+    tunnelUp: !!(tf.managed && tf.managed.running) || !!(tf.external && tf.external.running),
+    sync: syncState(), ts: Date.now() };
 }
 
 const LOGIN_HTML = `<!doctype html><html lang="id"><head><meta charset="utf-8">
@@ -203,6 +761,47 @@ a{color:var(--accent);text-decoration:none;cursor:pointer}a:hover{text-decoratio
 .svc .ic{width:42px;height:42px;border-radius:12px;background:var(--raised);display:flex;align-items:center;justify-content:center;color:var(--accent);flex:none}
 .svc b{font-size:15.5px}.svc .sub{color:var(--sub);font-size:13px;margin-top:2px}
 canvas#spark{width:100%;height:64px;display:block;margin-top:10px}
+
+/* ===== v1.2 animasi (transform+opacity saja, ringan) ===== */
+@keyframes fadeUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+@keyframes pageIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes pulseDot{0%,100%{box-shadow:0 0 0 3px rgba(119,201,139,.15)}50%{box-shadow:0 0 0 6px rgba(119,201,139,.05)}}
+@keyframes shimmer{from{background-position:200% 0}to{background-position:-200% 0}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes toastIn{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+@keyframes modalIn{from{opacity:0;transform:scale(.96) translateY(8px)}to{opacity:1;transform:none}}
+@keyframes termIn{from{opacity:0}to{opacity:1}}
+main>*{animation:pageIn .28s ease both}
+.fadeup{animation:fadeUp .35s ease both}
+.card{transition:transform .18s ease,border-color .18s ease}
+.card:hover{transform:translateY(-2px);border-color:#3a4048}
+nav button{transition:background .15s ease,color .15s ease,transform .15s ease}
+nav button:hover{transform:translateX(2px)}
+.btn{transition:transform .15s ease,border-color .15s ease,color .15s ease,filter .15s ease}
+.btn:hover{transform:translateY(-1px)}
+.btn:active{transform:translateY(0) scale(.98)}
+.bar i{transition:width .7s cubic-bezier(.22,1,.36,1)}
+.dot{animation:pulseDot 2.2s ease-in-out infinite}
+.dot.down{animation:none}
+#termOut{animation:termIn .25s ease both}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:18px;background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:6px;width:fit-content;max-width:100%}
+.tabs button{background:none;border:0;color:var(--sub);padding:9px 16px;border-radius:10px;cursor:pointer;font-size:14px;transition:background .15s ease,color .15s ease}
+.tabs button.on{background:rgba(227,164,85,.16);color:var(--accent);font-weight:700}
+.tabs button:hover{color:var(--text)}
+.skel .skline{height:14px;border-radius:7px;margin:10px 0;background:linear-gradient(90deg,var(--raised) 25%,#262b31 50%,var(--raised) 75%);background-size:200% 100%;animation:shimmer 1.3s linear infinite}
+.skline.w40{width:40%}.skline.w60{width:60%}.skline.w80{width:80%}
+button.loading{pointer-events:none;opacity:.75}
+button.loading::after{content:"";width:13px;height:13px;margin-left:8px;border-radius:50%;border:2px solid currentColor;border-top-color:transparent;display:inline-block;vertical-align:-2px;animation:spin .7s linear infinite}
+#toast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%);background:var(--raised);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:12px 18px;font-size:14px;z-index:60;opacity:0;pointer-events:none;max-width:92vw;text-align:center;box-shadow:0 16px 40px rgba(0,0,0,.45)}
+#toast.show{opacity:1;animation:toastIn .25s ease both}
+#toast.bad{border-color:var(--danger);color:var(--danger)}
+.modalwrap{position:fixed;inset:0;background:rgba(0,0,0,.62);z-index:50;display:flex;align-items:center;justify-content:center;padding:18px;animation:termIn .18s ease both}
+.modal{width:min(94vw,520px);max-height:90vh;overflow:auto;animation:modalIn .22s cubic-bezier(.22,1,.36,1) both}
+.modal select{width:100%}
+@media(min-width:821px){#toast{bottom:28px}}
+@media(prefers-reduced-motion:reduce){
+ *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
+}
 .kv{display:grid;grid-template-columns:170px 1fr;gap:10px 16px;font-size:14.5px}
 .kv dt{color:var(--sub)}.kv dd{margin:0;word-break:break-word}
 @media(max-width:820px){
@@ -443,7 +1042,8 @@ function vTerm(){
  '<button onclick="termFontCh(-1)">A-</button><button onclick="termFontCh(1)">A+</button>'+
  '</div></div>'+
  '<p class="muted" style="margin-top:14px">Command runner, bukan PTY penuh: warna ANSI dirender, cd persisten, timeout 30 detik. Program interaktif (nano, top) pakai terminal aplikasi AndroidVPS atau SSH. Ctrl Z/D tidak bisa menghentikan proses di mode ini.</p>';
- api('/api/stats').then(s=>{if($('cwdLbl'))$('cwdLbl').textContent=s.cwd+' $'});
+ 
+api('/api/stats').then(s=>{if($('cwdLbl'))$('cwdLbl').textContent=s.cwd+' $'});
  setTimeout(()=>$('cmd')&&$('cmd').focus(),50);
 }
 function termPrint(html){const out=$('termOut');out.innerHTML+=html;out.scrollTop=out.scrollHeight}
@@ -539,6 +1139,762 @@ async function panelAct(a){
  try{await api('/api/panel/'+a,{method:'POST'})}catch(e){}
  $('panelStat').textContent=a==='restart'?'Panel restart, tunggu beberapa detik lalu refresh halaman.':'Panel dimatikan. Watchdog start.sh bisa menyalakannya lagi; stop permanen pakai bash ~/panel/stop.sh di terminal aplikasi.';
 }
+
+/* ===== v1.2 UI: tabs services, projects CRUD, settings lengkap, animasi ===== */
+function toast(msg, bad){
+  let t=$('toast'); if(!t){t=document.createElement('div');t.id='toast';document.body.appendChild(t)}
+  t.textContent=msg; t.className='show'+(bad?' bad':'');
+  clearTimeout(t._h); t._h=setTimeout(()=>{t.className=''},3200);
+}
+function modal(html){
+  closeModal();
+  const m=document.createElement('div'); m.id='modalWrap'; m.className='modalwrap';
+  m.innerHTML='<div class="modal card">'+html+'</div>';
+  m.addEventListener('click',e=>{if(e.target===m)closeModal()});
+  document.body.appendChild(m);
+  const inp=m.querySelector('input,textarea,select'); if(inp)inp.focus();
+}
+function closeModal(){const m=$('modalWrap'); if(m)m.remove()}
+function typedConfirm(title, name, btnLabel, onOk){
+  modal('<h3 style="margin:0 0 10px">'+esc(title)+'</h3><p class="muted">Ketik <b>'+esc(name)+'</b> untuk konfirmasi. Aksi ini tidak bisa dibatalkan.</p>'+
+  '<input id="tcIn" style="width:100%" placeholder="'+esc(name)+'"><div class="row" style="margin-bottom:0">'+
+  '<button class="btn danger" id="tcOk">'+esc(btnLabel)+'</button><button class="btn" onclick="closeModal()">Batal</button></div>');
+  $('tcOk').onclick=()=>{ if($('tcIn').value!==name){toast('Nama tidak cocok',true);return} closeModal(); onOk(); };
+}
+function skel(n){let h='';for(let i=0;i<(n||3);i++)h+='<div class="card skel"><div class="skline w40"></div><div class="skline w80"></div><div class="skline w60"></div></div>';return '<div class="grid">'+h+'</div>'}
+function tabsHtml(tabs, active, fn){
+  return '<div class="tabs">'+tabs.map(t=>'<button class="'+(t[0]===active?'on':'')+'" onclick="'+fn+'(this.dataset.t)" data-t="'+t[0]+'">'+t[1]+'</button>').join('')+'</div>';
+}
+async function post(p, body){
+  const r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+  return r.json();
+}
+function spinBtn(btn, on){ if(!btn)return; btn.disabled=!!on; btn.classList.toggle('loading',!!on); }
+
+/* ---------- Dashboard ringkasan ---------- */
+const _vDashOrig=vDash;
+vDash=async function(){
+  await _vDashOrig();
+  const sec=document.createElement('div'); sec.id='sumSec';
+  sec.innerHTML='<h3 class="sec">Ringkasan</h3>'+skel(4);
+  const main=$('main'); main.insertBefore(sec, main.children[3]||null);
+  try{
+    const s=await api('/api/summary'); if(view!=='dash')return;
+    const card=(l,v,sub)=>'<div class="card fadeup"><div class="lbl">'+l+'</div><div class="val" style="font-size:20px">'+v+'</div><div class="sub">'+sub+'</div></div>';
+    sec.innerHTML='<h3 class="sec">Ringkasan</h3><div class="grid">'+
+      card('Services',s.servicesUp+' / '+s.servicesTotal+' jalan', s.servicesDown.length?'mati: '+esc(s.servicesDown.join(', ')):'semua yang terpasang jalan')+
+      card('Projects',s.projectsRunning+' jalan',s.projects+' project terdaftar/terdeteksi')+
+      card('Schedules',s.schedules+' job aktif','cron panel + aplikasi')+
+      card('Tunnel',s.tunnelUp?'cloudflared jalan':'cloudflared mati',s.tunnelUp?'route publik bisa jalan':'nyalakan dari aplikasi')+
+      '</div>'+
+      (s.topDisk.length?'<h3 class="sec">Disk project terbesar</h3><div class="tblwrap"><table><tr><th>Project</th><th>Ukuran</th></tr>'+
+        s.topDisk.map(x=>'<tr><td><b>'+esc(x.name)+'</b></td><td>'+fmt(x.disk)+'</td></tr>').join('')+'</table></div>':'')+
+      (s.panelLog?'<h3 class="sec">Log panel terakhir</h3><pre>'+ansiHtml(s.panelLog)+'</pre>':'');
+  }catch(e){ sec.innerHTML=''; }
+};
+
+/* ---------- Services tabs ---------- */
+let svcTab='services';
+function svcTabGo(t){svcTab=t;vServices()}
+vServices=async function(){
+  $('main').innerHTML=head('Services','Layanan, database, jadwal, dan runtime di Debian')+
+    tabsHtml([['services','Services'],['databases','Databases'],['schedules','Schedules'],['runtimes','Runtimes']],svcTab,'svcTabGo')+
+    '<div id="svcBody">'+skel(4)+'</div><pre id="svcOut" class="hide"></pre>';
+  ({services:svcMain,databases:svcDatabases,schedules:svcSchedules,runtimes:svcRuntimes}[svcTab])();
+};
+async function svcMain(){
+  const d=await api('/api/services'); if(view!=='services'||svcTab!=='services')return;
+  $('svcBody').innerHTML='<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">'+d.items.map((s,i)=>
+    '<div class="card svc fadeup" style="animation-delay:'+(i*40)+'ms"><div class="ic">'+ICONS.services+'</div><div style="flex:1;min-width:150px"><b>'+esc(s.name)+'</b>'+
+    '<div class="sub">'+(s.port?'port '+s.port+' · ':'')+esc(s.detail)+'</div></div>'+
+    (s.up?'<span class="badge"><span class="dot" style="margin:0"></span>Jalan</span>':(s.installed?'<span class="badge down">Mati</span>':'<span class="badge warn">Tidak terpasang</span>'))+
+    '<div style="width:100%">'+(s.actions.length?s.actions.map(a=>'<button class="btn sm" data-id="'+s.id+'" data-a="'+a+'" data-n="'+esc(s.name)+'" onclick="svcAct2(this)">'+a+'</button>').join(''):
+     '<span class="muted">Aksi tidak tersedia di panel — pakai aplikasi.</span>')+'</div></div>').join('')+'</div>'+
+    '<p class="muted" style="margin-top:16px">Start/stop stack penuh + supervisor dikelola aplikasi AndroidVPS (foreground service). Panel: pantau + aksi aman per layanan.</p>';
+}
+async function svcAct2(btn){
+  if(!confirm(btn.dataset.a+' '+btn.dataset.n+'?'))return;
+  spinBtn(btn,true);
+  const out=$('svcOut'); out.classList.remove('hide'); out.textContent='Menjalankan…';
+  const d=await post('/api/service/action',{id:btn.dataset.id,action:btn.dataset.a});
+  out.textContent=d.error||d.output||'Selesai.'; toast(d.error||'Selesai',!!d.error);
+  setTimeout(vServices,1200);
+}
+async function svcDatabases(){
+  const d=await api('/api/databases'); if(view!=='services'||svcTab!=='databases')return;
+  const block=(key,title,port)=>{
+    const e=d[key];
+    if(!e.installed)return '<div class="card fadeup"><div class="lbl">'+title+'</div><div class="sub">Tidak terpasang. Install dari aplikasi: Services → Runtimes.</div></div>';
+    return '<div class="card fadeup"><div class="lbl">'+title+' · port '+port+'</div>'+
+      (e.up?'<span class="badge"><span class="dot" style="margin:0"></span>Jalan</span>':'<span class="badge down">Tidak merespons</span>')+
+      (e.error?'<div class="sub">'+esc(e.error)+'</div>':'')+
+      '<h4 style="margin:16px 0 8px">Database</h4>'+
+      (e.databases.length?e.databases.map(n=>'<div class="row" style="margin:6px 0"><span class="mono" style="flex:1">'+esc(n)+'</span>'+
+        '<button class="btn sm danger" data-e="'+key+'" data-n="'+esc(n)+'" onclick="dbDrop(this)">Drop</button></div>').join('')
+        :'<div class="muted">Belum ada database aplikasi.</div>')+
+      '<h4 style="margin:16px 0 8px">User</h4><div class="muted mono">'+(e.users.length?esc(e.users.join(', ')):'—')+'</div>'+
+      '<div class="row" style="margin-bottom:0"><input id="dbNew-'+key+'" placeholder="nama database baru" style="flex:1;min-width:160px">'+
+      '<button class="btn primary" data-e="'+key+'" onclick="dbCreate(this)">Buat database + user</button></div>'+
+      '<div class="muted" id="dbStat-'+key+'" style="margin-top:10px"></div></div>';
+  };
+  $('svcBody').innerHTML='<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr))">'+
+    block('mariadb','MariaDB',3306)+block('postgresql','PostgreSQL',5432)+'</div>'+
+    '<p class="muted" style="margin-top:16px">Password user baru digenerate dan ditampilkan <b>sekali</b> di sini, tidak disimpan panel. Kredensial admin dibaca dari file config lokal aplikasi, tidak pernah ditampilkan.</p>';
+}
+async function dbCreate(btn){
+  const engine=btn.dataset.e, name=$('dbNew-'+engine).value.trim();
+  if(!name){toast('Isi nama database dulu',true);return}
+  if(!confirm('Buat database + user "'+name+'" di '+engine+'?'))return;
+  spinBtn(btn,true);
+  const d=await post('/api/databases/create',{engine,name});
+  spinBtn(btn,false);
+  if(d.error){toast(d.error,true);return}
+  modal('<h3 style="margin:0 0 10px">Database dibuat</h3><p class="muted">Simpan sekarang, password tidak ditampilkan lagi:</p>'+
+    '<pre>'+esc(d.url)+'</pre><div class="row" style="margin-bottom:0">'+
+    '<button class="btn primary" onclick="navigator.clipboard&&navigator.clipboard.writeText(this.dataset.u);toast(\\'URL tersalin\\')" data-u="'+esc(d.url)+'">Salin connection URL</button>'+
+    '<button class="btn" onclick="closeModal();vServices()">Tutup</button></div>');
+}
+function dbDrop(btn){
+  const engine=btn.dataset.e, name=btn.dataset.n;
+  typedConfirm('Drop database '+name+' di '+engine+'?', name, 'Drop permanen', async()=>{
+    const d=await post('/api/databases/drop',{engine,name,confirm:name});
+    toast(d.error||'Database di-drop',!!d.error); vServices();
+  });
+}
+const CRON_PRESETS=[['Tiap menit','* * * * *'],['Tiap 5 menit','*/5 * * * *'],['Tiap jam','0 * * * *'],
+  ['Harian 03:00','0 3 * * *'],['Senin 03:00','0 3 * * 1'],['Tanggal 1 03:00','0 3 1 * *']];
+async function svcSchedules(){
+  const d=await api('/api/schedules'); if(view!=='services'||svcTab!=='schedules')return;
+  const jobCard=j=>'<div class="card fadeup" style="margin-bottom:12px"><div class="svc"><div style="flex:1;min-width:200px"><b>'+esc(j.name)+'</b>'+
+    '<div class="sub mono">'+esc(j.schedule)+' · '+esc(j.cwd||'/root')+'</div><div class="sub mono">'+esc(j.command)+'</div></div>'+
+    (j.enabled?'<span class="badge"><span class="dot" style="margin:0"></span>Aktif</span>':'<span class="badge warn">Pause</span>')+'</div>'+
+    '<div class="row" style="margin-bottom:0">'+
+    '<button class="btn sm" data-id="'+j.id+'" onclick="schedRun(this)">Run now</button>'+
+    '<button class="btn sm" data-id="'+j.id+'" onclick="schedLog(this)">Log</button>'+
+    '<button class="btn sm" data-id="'+j.id+'" onclick="schedToggle(this)">'+(j.enabled?'Pause':'Resume')+'</button>'+
+    '<button class="btn sm" data-id="'+j.id+'" onclick="schedEdit(this)">Edit</button>'+
+    '<button class="btn sm danger" data-id="'+j.id+'" data-n="'+esc(j.name)+'" onclick="schedDel(this)">Hapus</button></div></div>';
+  window._schedJobs=d.items;
+  $('svcBody').innerHTML=
+    (d.cronInstalled?'':'<div class="card" style="margin-bottom:12px"><span class="badge warn">cron belum terpasang</span><div class="sub">Job tersimpan di panel; install cron dari aplikasi (Services → Schedules, job pertama) supaya jalan terjadwal. Run now tetap bisa.</div></div>')+
+    '<div class="row" style="margin-top:0"><button class="btn primary" onclick="schedForm()">+ Job baru</button></div>'+
+    (d.items.length?d.items.map(jobCard).join(''):'<div class="card empty">Belum ada job panel.</div>')+
+    (d.apkJobs.length?'<h3 class="sec">Job dari aplikasi (read-only di panel)</h3><div class="tblwrap"><table><tr><th>File</th><th>Jadwal</th></tr>'+
+      d.apkJobs.map(j=>'<tr><td class="mono">'+esc(j.name)+'</td><td class="mono">'+esc(j.schedule)+'</td></tr>').join('')+'</table></div>':'')+
+    '<pre id="schedOut" class="hide" style="margin-top:14px"></pre>';
+}
+function schedForm(job){
+  job=job||{};
+  modal('<h3 style="margin:0 0 14px">'+(job.id?'Edit job':'Job baru')+'</h3>'+
+  '<label class="muted">Nama</label><input id="scName" style="width:100%;margin:6px 0 12px" value="'+esc(job.name||'')+'">'+
+  '<label class="muted">Preset</label><div class="row">'+CRON_PRESETS.map(p=>'<button class="btn sm" data-s="'+p[1]+'" onclick="document.getElementById(\\'scSched\\').value=this.dataset.s">'+p[0]+'</button>').join('')+'</div>'+
+  '<label class="muted">Jadwal cron (menit jam tanggal bulan weekday)</label><input id="scSched" class="mono" style="width:100%;margin:6px 0 12px" value="'+esc(job.schedule||'0 3 * * *')+'">'+
+  '<label class="muted">Command</label><input id="scCmd" class="mono" style="width:100%;margin:6px 0 12px" value="'+esc(job.command||'')+'" placeholder="php artisan schedule:run">'+
+  '<label class="muted">Folder kerja</label><input id="scCwd" class="mono" style="width:100%;margin:6px 0 14px" value="'+esc(job.cwd||'/root')+'">'+
+  '<div class="row" style="margin-bottom:0"><button class="btn primary" id="scSave">Simpan</button>'+
+  '<button class="btn" onclick="closeModal()">Batal</button></div>');
+  $('scSave').onclick=async()=>{
+    const d=await post('/api/schedules/save',{id:job.id||'',name:$('scName').value,schedule:$('scSched').value,
+      command:$('scCmd').value,cwd:$('scCwd').value,enabled:job.enabled!==false});
+    if(d.error){toast(d.error,true);return}
+    closeModal(); toast('Job tersimpan'+(d.sync&&d.sync.note?' — '+d.sync.note:'')); vServices();
+  };
+}
+function schedEdit(btn){schedForm((window._schedJobs||[]).find(j=>j.id===btn.dataset.id))}
+async function schedToggle(btn){
+  const j=(window._schedJobs||[]).find(x=>x.id===btn.dataset.id); if(!j)return;
+  const d=await post('/api/schedules/save',Object.assign({},j,{enabled:!j.enabled}));
+  toast(d.error||(j.enabled?'Job di-pause':'Job aktif lagi'),!!d.error); vServices();
+}
+async function schedRun(btn){
+  spinBtn(btn,true);
+  const d=await post('/api/schedules/run',{id:btn.dataset.id});
+  spinBtn(btn,false);
+  const out=$('schedOut'); out.classList.remove('hide');
+  out.innerHTML=ansiHtml(d.error||d.output||'(tidak ada output)'); out.scrollIntoView({behavior:'smooth'});
+}
+async function schedLog(btn){
+  const d=await api('/api/schedules/log?id='+encodeURIComponent(btn.dataset.id));
+  const out=$('schedOut'); out.classList.remove('hide'); out.innerHTML=ansiHtml(d.content||'');
+  out.scrollIntoView({behavior:'smooth'});
+}
+function schedDel(btn){
+  if(!confirm('Hapus job "'+btn.dataset.n+'"?'))return;
+  post('/api/schedules/delete',{id:btn.dataset.id}).then(d=>{toast(d.error||'Job dihapus',!!d.error);vServices()});
+}
+async function svcRuntimes(){
+  const d=await api('/api/runtimes'); if(view!=='services'||svcTab!=='runtimes')return;
+  $('svcBody').innerHTML='<div class="tblwrap fadeup"><table><tr><th>Runtime</th><th>Versi</th><th>Path</th><th>Status</th></tr>'+
+    d.items.map(r=>'<tr><td><b>'+esc(r.name)+'</b></td><td class="mono">'+esc(r.version||'—')+'</td><td class="mono muted">'+esc(r.path||'')+'</td>'+
+    '<td>'+(r.installed?'<span class="badge">Terpasang</span>':'<span class="badge warn">Belum</span>')+'</td></tr>').join('')+'</table></div>'+
+    '<p class="muted" style="margin-top:16px">Install/hapus/ganti default runtime (PHP 8.1–8.6, Node 18–24, Go, Python, Caddy, MariaDB, PostgreSQL, OpenSSH, Supervisor) dari <b>aplikasi</b>: Services → Runtimes. Panel menampilkan yang benar-benar terdeteksi di Debian.</p>';
+}
+
+/* ---------- Projects CRUD ---------- */
+let projCache=[];
+vProjects=async function(){
+  $('main').innerHTML=head('Projects','Buat, jalanin, dan kelola project dari panel')+
+    '<div class="row" style="margin-top:0"><button class="btn primary" onclick="projForm()">+ Project baru</button>'+
+    '<a class="btn" href="/api/projects/manifest">Export manifest</a>'+
+    '<label class="btn" style="cursor:pointer">Import manifest<input type="file" accept=".json" class="hide" onchange="projImport(this)"></label>'+
+    '<span class="muted" id="projStat"></span></div><div id="projList">'+skel(4)+'</div>';
+  const d=await api('/api/projects/list'); if(view!=='projects')return;
+  projCache=d.items; window._nextPort=d.nextPort;
+  if(!d.items.length){$('projList').innerHTML='<div class="card empty">Belum ada project. Tap <b>+ Project baru</b>.</div>';return}
+  $('projList').innerHTML='<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr))">'+d.items.map((p,i)=>{
+    const health=p.health?(p.health.code?'<span class="badge">HTTP '+p.health.code+' · '+p.health.ms+' ms</span>':'<span class="badge down">Port tidak merespons</span>'):'';
+    return '<div class="card fadeup" style="animation-delay:'+(i*40)+'ms"><div class="lbl">'+esc(p.runtime)+' · '+esc(p.mode)+(p.port?' · port '+p.port:'')+
+    (p.source==='detected'?' · terdeteksi':'')+'</div>'+
+    '<div class="val" style="font-size:19px">'+esc(p.name)+'</div><div class="sub mono">'+esc(p.path)+'</div>'+
+    '<div class="row" style="margin:10px 0 0">'+(p.running?'<span class="badge"><span class="dot" style="margin:0"></span>Jalan · PID '+p.pid+'</span>':'<span class="badge down">Berhenti</span>')+health+
+    (p.disk!=null?'<span class="badge warn">'+fmt(p.disk)+'</span>':'')+'</div>'+
+    '<div class="row" style="margin-bottom:0">'+
+    (p.source==='detected'
+      ? '<button class="btn sm primary" data-p="'+esc(p.path)+'" onclick="projAdopt(this)">Adopsi ke panel</button>'
+      : (p.running
+        ? '<button class="btn sm" data-id="'+p.id+'" data-a="restart" onclick="projAct(this)">Restart</button><button class="btn sm danger" data-id="'+p.id+'" data-a="stop" onclick="projAct(this)">Stop</button>'
+        : '<button class="btn sm primary" data-id="'+p.id+'" data-a="start" onclick="projAct(this)">Start</button>')+
+        '<button class="btn sm" data-id="'+p.id+'" onclick="projEdit(this)">Edit</button>'+
+        '<button class="btn sm" data-slug="'+esc(p.slug)+'" onclick="projLog(this)">Log</button>'+
+        ((p.runtime==='static'||p.runtime==='php')?'<button class="btn sm" data-id="'+p.id+'" onclick="projVhost(this)">Vhost</button>':'')+
+        '<button class="btn sm danger" data-id="'+p.id+'" onclick="projDel(this)">Hapus</button>')+
+    '<button class="btn sm" data-p="'+esc(p.path)+'" onclick="openInFiles(this.dataset.p)">File</button>'+
+    '<button class="btn sm" data-p="'+esc(p.path)+'" onclick="openInTerm(this.dataset.p)">Terminal</button>'+
+    '</div></div>'}).join('')+'</div><pre id="projOut" class="hide" style="margin-top:14px"></pre>'+
+    '<p class="muted" style="margin-top:16px">Manifest panel format field-nya sama dengan APK, tapi file APK ada di app storage (tidak terjangkau dari Debian) — project aplikasi muncul sebagai "terdeteksi" dan bisa diadopsi. Vhost ditulis ke ~/panel/vhosts, dan ke /etc/nginx/conf.d bila nginx ada.</p>';
+};
+function projForm(p){
+  p=p||{};
+  const rt=['static','php','node','python','go','worker'];
+  modal('<h3 style="margin:0 0 14px">'+(p.id?'Edit project':'Project baru')+'</h3>'+
+  '<label class="muted">Nama</label><input id="pjName" style="width:100%;margin:6px 0 12px" value="'+esc(p.name||'')+'" placeholder="toko-online">'+
+  (p.id?'':'<label class="muted">Runtime</label><select id="pjRt" style="width:100%;margin:6px 0 12px;padding:10px;border-radius:11px;background:var(--raised);color:var(--text);border:1px solid var(--line)">'+
+    rt.map(r=>'<option value="'+r+'">'+r+'</option>').join('')+'</select>')+
+  '<label class="muted">Port (kosong = otomatis dari 8081)</label><input id="pjPort" type="number" style="width:100%;margin:6px 0 12px" value="'+(p.port||'')+'" placeholder="'+(window._nextPort||8081)+'">'+
+  '<label class="muted">Web root (php/static)</label><input id="pjWeb" class="mono" style="width:100%;margin:6px 0 12px" value="'+esc(p.webRoot||'')+'" placeholder="public / .">'+
+  '<label class="muted">Start command (kosong = default runtime, {port} {host} {webroot} bisa dipakai)</label><input id="pjCmd" class="mono" style="width:100%;margin:6px 0 12px" value="'+esc(p.command||'')+'" placeholder="node server.js">'+
+  (p.id?'':'<label class="muted">Git URL (opsional, clone depth-1 ganti starter)</label><input id="pjGit" class="mono" style="width:100%;margin:6px 0 14px" placeholder="https://github.com/user/repo.git">')+
+  '<div class="row" style="margin-bottom:0"><button class="btn primary" id="pjSave">'+(p.id?'Simpan':'Buat project')+'</button>'+
+  '<button class="btn" onclick="closeModal()">Batal</button></div>');
+  $('pjSave').onclick=async ev=>{
+    spinBtn(ev.target,true);
+    const body={name:$('pjName').value,port:$('pjPort').value?parseInt($('pjPort').value,10):0,
+      webRoot:$('pjWeb').value,command:$('pjCmd').value};
+    let d;
+    if(p.id){body.id=p.id;d=await post('/api/projects/update',body)}
+    else{body.runtime=$('pjRt').value;body.gitUrl=$('pjGit').value;d=await post('/api/projects/create',body)}
+    spinBtn(ev.target,false);
+    if(d.error){toast(d.error,true);return}
+    closeModal(); toast(p.id?'Project diperbarui':'Project dibuat'+(d.note?' — '+d.note:'')); vProjects();
+  };
+}
+function projEdit(btn){projForm(projCache.find(p=>p.id===btn.dataset.id))}
+async function projAdopt(btn){
+  const d=await post('/api/projects/adopt',{path:btn.dataset.p});
+  toast(d.error||'Project diadopsi, port '+d.project.port,!!d.error); vProjects();
+}
+async function projAct(btn){
+  const p=projCache.find(x=>x.id===btn.dataset.id);
+  if(btn.dataset.a==='stop'&&!confirm('Stop project '+p.name+'?'))return;
+  spinBtn(btn,true);
+  const d=await post('/api/projects/action',{id:btn.dataset.id,action:btn.dataset.a});
+  toast(d.error||('Project '+btn.dataset.a+(d.note?' — '+d.note:'')),!!d.error);
+  setTimeout(vProjects,900);
+}
+async function projLog(btn){
+  const d=await api('/api/projects/log?slug='+encodeURIComponent(btn.dataset.slug));
+  const out=$('projOut'); out.classList.remove('hide'); out.innerHTML=ansiHtml(d.content||'');
+  out.scrollIntoView({behavior:'smooth'});
+}
+async function projVhost(btn){
+  const d=await post('/api/projects/action',{id:btn.dataset.id,action:'vhost'});
+  modal('<h3 style="margin:0 0 10px">Vhost nginx</h3><pre>'+esc(d.content||d.error||'')+'</pre>'+
+    '<div class="row" style="margin-bottom:0"><button class="btn" onclick="closeModal()">Tutup</button></div>');
+}
+function projDel(btn){
+  const p=projCache.find(x=>x.id===btn.dataset.id);
+  modal('<h3 style="margin:0 0 10px">Hapus project '+esc(p.name)+'?</h3>'+
+  '<label class="muted" style="display:block;margin-bottom:12px"><input type="checkbox" id="pjDelFolder"> Sekalian hapus folder '+esc(p.path)+' (permanen)</label>'+
+  '<p class="muted">Ketik <b>'+esc(p.name)+'</b> untuk konfirmasi:</p><input id="pjDelName" style="width:100%">'+
+  '<div class="row" style="margin-bottom:0"><button class="btn danger" id="pjDelOk">Hapus</button>'+
+  '<button class="btn" onclick="closeModal()">Batal</button></div>');
+  $('pjDelOk').onclick=async()=>{
+    const d=await post('/api/projects/delete',{id:p.id,confirm:$('pjDelName').value,deleteFolder:$('pjDelFolder').checked});
+    if(d.error){toast(d.error,true);return}
+    closeModal(); toast('Project dihapus — '+d.note); vProjects();
+  };
+}
+async function projImport(inp){
+  const f=inp.files[0]; if(!f)return;
+  const text=await f.text();
+  if(!confirm('Import manifest mengganti daftar project panel. Lanjut?'))return;
+  const d=await post('/api/projects/import',{text});
+  toast(d.error||('Import '+d.count+' project selesai'),!!d.error); vProjects();
+}
+
+/* ---------- Tunnel routes ---------- */
+const _vTunnelOrig=vTunnel;
+vTunnel=async function(){
+  await _vTunnelOrig();
+  const box=$('tunBox'); if(!box)return;
+  const d=await api('/api/tunnel/routes'); if(view!=='tunnel')return;
+  const sec=document.createElement('div');
+  sec.innerHTML='<h3 class="sec">Route lokal terdeteksi</h3>'+
+    (d.items.length?'<div class="tblwrap fadeup"><table><tr><th>Hostname / vhost</th><th>Service</th><th>Sumber</th></tr>'+
+      d.items.map(r=>'<tr><td class="mono">'+esc(r.hostname)+'</td><td class="mono">'+esc(r.service)+'</td><td class="muted mono">'+esc(r.source)+'</td></tr>').join('')+'</table></div>'
+      :'<div class="card empty">Belum ada route lokal terbaca (config.yml / vhost avps-*). Route token-mode dikelola Cloudflare, edit dari aplikasi.</div>')+
+    '<div class="card fadeup" style="margin-top:14px"><div class="lbl">Tes route</div>'+
+    '<div class="row" style="margin:0"><input id="tunHost" placeholder="panel.domainkamu" style="flex:1;min-width:180px">'+
+    '<input id="tunPort" type="number" placeholder="8091" style="width:110px">'+
+    '<button class="btn primary" onclick="tunTest(this)">Tes lokal + publik</button></div>'+
+    '<div class="muted" id="tunTestOut" style="margin-top:10px"></div></div>';
+  box.appendChild(sec);
+};
+async function tunTest(btn){
+  spinBtn(btn,true);
+  const d=await post('/api/tunnel/test',{hostname:$('tunHost').value.trim(),port:parseInt($('tunPort').value,10)||0});
+  spinBtn(btn,false);
+  $('tunTestOut').textContent=
+    (d.local?'Lokal: '+(d.local.code?'HTTP '+d.local.code+' · '+d.local.ms+' ms':'tidak merespons'):'')+
+    (d.public?' · Publik: '+(d.public.code?'HTTP '+d.public.code:'tidak merespons (DNS/tunnel belum jalan)'):'');
+}
+
+/* ---------- File extras ---------- */
+const _vFilesOrig=vFiles;
+vFiles=function(){
+  _vFilesOrig();
+  const card=document.querySelector('#main .card');
+  if(card){
+    const row=document.createElement('div'); row.className='row'; row.style.marginBottom='0';
+    row.innerHTML='<input id="fileQ" placeholder="Cari file di folder ini…" style="flex:1;min-width:180px">'+
+      '<button class="btn" onclick="fileSearch()">Cari</button>'+
+      '<button class="btn" onclick="fileNew()">+ File</button><span class="muted" id="searchStat"></span>';
+    card.appendChild(row);
+  }
+};
+async function fileSearch(){
+  const q=$('fileQ').value.trim(); if(!q)return;
+  $('searchStat').textContent='Mencari…';
+  const d=await api('/api/files/search?path='+encodeURIComponent(cur)+'&q='+encodeURIComponent(q));
+  $('searchStat').textContent=d.error||(d.items.length+' hasil');
+  if(d.error)return;
+  $('fileRows').innerHTML=d.items.map(f=>'<tr><td>'+(f.dir?'<a onclick="list(this.dataset.p)" data-p="'+esc(f.path)+'"><b>'+esc(f.name)+'</b></a>':esc(f.name))+
+    '<div class="muted mono" style="font-size:11.5px">'+esc(f.path)+'</div></td><td>'+(f.dir?'—':fmt(f.size))+'</td><td class="muted">'+esc(f.mtime)+'</td>'+
+    '<td><button class="btn sm" data-p="'+esc(f.path)+'" onclick="fileProps(this)">Properti</button></td></tr>').join('')
+    ||'<tr><td colspan="4"><div class="empty">Tidak ketemu.</div></td></tr>';
+}
+async function fileNew(){
+  const n=prompt('Nama file baru di '+cur); if(!n)return;
+  const d=await post('/api/files/new',{path:cur+'/'+n});
+  toast(d.error||'File dibuat',!!d.error); list(cur);
+}
+async function fileProps(btn){
+  const p=btn.dataset.p;
+  const d=await api('/api/files/props?path='+encodeURIComponent(p));
+  if(d.error){toast(d.error,true);return}
+  modal('<h3 style="margin:0 0 12px">Properti</h3><dl class="kv">'+
+    '<dt>Path</dt><dd class="mono">'+esc(d.path)+'</dd><dt>Tipe</dt><dd>'+(d.dir?'Folder':'File')+'</dd>'+
+    '<dt>Ukuran</dt><dd>'+fmt(d.disk!=null?d.disk:d.size)+'</dd><dt>Izin</dt><dd class="mono">'+esc(d.mode)+'</dd>'+
+    '<dt>Diubah</dt><dd>'+esc(d.mtime)+'</dd></dl>'+
+    '<div class="row"><input id="chmodIn" class="mono" value="'+esc(d.mode)+'" style="width:110px">'+
+    '<button class="btn" id="chmodBtn">Chmod</button>'+
+    '<button class="btn" id="compressBtn">Kompres .tar.gz</button>'+
+    ((/\\.(tar\\.gz|tgz|zip)$/i.test(p))?'<button class="btn" id="extractBtn">Ekstrak di sini</button>':'')+
+    '<button class="btn" onclick="closeModal()">Tutup</button></div>');
+  $('chmodBtn').onclick=async()=>{
+    const r=await post('/api/files/chmod',{path:p,mode:$('chmodIn').value.trim()});
+    toast(r.error||'Izin diubah',!!r.error); if(!r.error)closeModal();
+  };
+  $('compressBtn').onclick=async ev=>{
+    spinBtn(ev.target,true);
+    const r=await post('/api/files/compress',{path:p});
+    toast(r.error||('Arsip dibuat: '+r.dest+' ('+fmt(r.size)+')'),!!r.error);
+    if(!r.error){closeModal();list(cur)}
+  };
+  const ex=$('extractBtn');
+  if(ex)ex.onclick=async()=>{
+    if(!confirm('Ekstrak '+p+' ke folder ini? File sama nama ditimpa.'))return;
+    spinBtn(ex,true);
+    const r=await post('/api/files/extract',{path:p});
+    toast(r.error||'Ekstrak selesai ke '+r.dest,!!r.error);
+    if(!r.error){closeModal();list(cur)}
+  };
+}
+/* tambah tombol Properti di listing biasa */
+const _listOrig=list;
+list=async function(p){
+  await _listOrig(p);
+  document.querySelectorAll('#fileRows tr').forEach(tr=>{
+    const td=tr.children[3]; if(!td||td.querySelector('[data-props]'))return;
+    const btn=document.createElement('button'); btn.className='btn sm'; btn.textContent='Properti';
+    btn.dataset.props='1';
+    const nameEl=tr.children[0]; const nm=nameEl.textContent.trim();
+    btn.onclick=()=>fileProps({dataset:{p:(cur==='/'?'':cur)+'/'+nm}});
+    td.appendChild(btn);
+  });
+};
+
+/* ---------- Terminal extras ---------- */
+try{ termHist=JSON.parse(localStorage.getItem('avps-term-hist')||'[]'); termHistIdx=termHist.length; }catch(e){}
+const _execOrig=execCmd;
+execCmd=async function(){
+  await _execOrig();
+  try{ localStorage.setItem('avps-term-hist',JSON.stringify(termHist.slice(-100))); }catch(e){}
+};
+const _vTermOrig=vTerm;
+vTerm=function(){
+  _vTermOrig();
+  const keys=document.querySelector('.keys');
+  if(keys){
+    const b1=document.createElement('button'); b1.textContent='Salin output';
+    b1.onclick=()=>{navigator.clipboard&&navigator.clipboard.writeText($('termOut').innerText);toast('Output tersalin')};
+    const b2=document.createElement('button'); b2.textContent='Clear';
+    b2.onclick=()=>{$('termOut').innerHTML=''};
+    keys.appendChild(b1); keys.appendChild(b2);
+  }
+};
+
+/* ---------- Settings lengkap ---------- */
+vSettings=async function(){
+  $('main').innerHTML=head('Settings','Token, backup, log, update, SSH, dan info panel')+
+  '<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr))">'+
+  '<div class="card fadeup"><div class="lbl">Ganti token panel</div>'+
+  '<label class="muted">Token lama</label><input id="oldTok" type="password" style="width:100%;margin:6px 0 12px">'+
+  '<label class="muted">Token baru (min. 8 karakter)</label><input id="newTok" type="password" style="width:100%;margin:6px 0 14px">'+
+  '<button class="btn primary" onclick="changeToken()">Simpan token baru</button><div class="muted" id="tokStat" style="margin-top:10px"></div></div>'+
+  '<div class="card fadeup"><div class="lbl">Info sistem</div><dl class="kv" id="infoKv"><dt>Memuat…</dt><dd></dd></dl></div>'+
+  '<div class="card fadeup"><div class="lbl">Backup & restore panel</div>'+
+  '<div class="sub">Arsip folder panel + manifest project/jadwal (token tidak ikut). Restore hanya manifest/jadwal/vhost/job, path traversal ditolak.</div>'+
+  '<div class="row" style="margin-bottom:0"><a class="btn primary" href="/api/settings/backup">Download backup</a>'+
+  '<label class="btn" style="cursor:pointer">Restore…<input type="file" accept=".gz,.tgz" class="hide" onchange="panelRestore(this)"></label></div>'+
+  '<div class="muted" id="backupStat" style="margin-top:10px"></div></div>'+
+  '<div class="card fadeup"><div class="lbl">Log & diagnostik</div>'+
+  '<div class="row" style="margin:0"><button class="btn" onclick="panelLogs(this)">Lihat panel.log</button>'+
+  '<a class="btn" href="/api/settings/diagnostics">Export diagnostik</a></div>'+
+  '<pre id="panelLogOut" class="hide" style="margin-top:12px"></pre></div>'+
+  '<div class="card fadeup"><div class="lbl">Update panel</div><div class="sub" id="updStat">Cek versi terbaru di GitHub rqzaa/androidvps-panel.</div>'+
+  '<div class="row" style="margin-bottom:0"><button class="btn" onclick="updCheck(this)">Cek update</button>'+
+  '<button class="btn primary hide" id="updBtn" onclick="updRun(this)">Update sekarang</button></div></div>'+
+  '<div class="card fadeup"><div class="lbl">SSH server</div><div id="sshBox" class="sub">Memeriksa…</div>'+
+  '<div class="row" style="margin-bottom:0"><input id="sshKey" class="mono" placeholder="ssh-ed25519 AAAA… komentar" style="flex:1;min-width:200px">'+
+  '<button class="btn" onclick="sshAddKey(this)">Tambah public key</button></div></div>'+
+  '<div class="card fadeup"><div class="lbl">Panel</div><div class="sub" style="margin-bottom:14px">Restart untuk menerapkan token/update. Watchdog start.sh menyalakan lagi.</div>'+
+  '<div class="row" style="margin:0"><button class="btn" onclick="panelAct(\\'restart\\')">Restart panel</button>'+
+  '<button class="btn danger" onclick="panelAct(\\'stop\\')">Stop panel</button></div><div class="muted" id="panelStat" style="margin-top:10px"></div></div>'+
+  '<div class="card fadeup"><div class="lbl">Di aplikasi AndroidVPS</div><div class="sub">Install Debian/stack/runtime, battery/Wi-Fi lock, foreground service, web server nginx/Caddy switch, MCP server, edit token/route Cloudflare, update APK, hapus Debian — kontrol Android murni, tidak bisa dari panel web.</div>'+
+  '<form method="POST" action="/logout" style="margin-top:14px"><button class="btn">Keluar dari panel</button></form></div></div>';
+  const d=await api('/api/settings/info'); if(view!=='settings')return;
+  $('infoKv').innerHTML='<dt>Versi panel</dt><dd>'+esc(d.panelVersion)+'</dd><dt>Node</dt><dd>'+esc(d.node)+'</dd>'+
+   '<dt>Sistem</dt><dd>'+esc(d.os)+'</dd><dt>Port panel</dt><dd>'+d.port+'</dd><dt>Panel jalan</dt><dd>'+esc(d.uptime)+'</dd><dt>RAM panel</dt><dd>'+fmt(d.rss)+'</dd>';
+  const s=await api('/api/settings/ssh'); if(view!=='settings')return;
+  $('sshBox').innerHTML=s.installed
+    ? 'OpenSSH terpasang · port '+s.port+' · password auth: '+esc(s.passwordAuth)+' · '+s.authorizedKeys+' public key terdaftar. Nyalakan/matikan sshd dari aplikasi (Settings → Remote access).'
+    : 'OpenSSH belum terpasang. Install dari aplikasi: Services → Runtimes.';
+};
+async function panelRestore(inp){
+  const f=inp.files[0]; if(!f)return;
+  if(!confirm('Restore '+f.name+'? Manifest/jadwal panel ditimpa isi arsip.'))return;
+  $('backupStat').textContent='Restore berjalan…';
+  const r=await fetch('/api/settings/restore',{method:'POST',body:f});
+  const d=await r.json();
+  $('backupStat').textContent=d.error||('Restore selesai: '+d.restored+' file. '+d.note);
+  toast(d.error||'Restore selesai',!!d.error); inp.value='';
+}
+async function panelLogs(btn){
+  spinBtn(btn,true);
+  const d=await api('/api/settings/logs'); spinBtn(btn,false);
+  const out=$('panelLogOut'); out.classList.remove('hide'); out.innerHTML=ansiHtml(d.content||'');
+}
+async function updCheck(btn){
+  spinBtn(btn,true);
+  const d=await api('/api/settings/update-check'); spinBtn(btn,false);
+  $('updStat').textContent=d.ok
+    ? (d.updateAvailable?'Ada update: '+d.current+' → '+d.latest+'. Update menjalankan git pull + install, panel restart.'
+      :'Sudah versi terbaru ('+d.current+').')
+    : d.note;
+  if(d.ok&&d.updateAvailable)$('updBtn').classList.remove('hide');
+}
+async function updRun(btn){
+  if(!confirm('Update panel sekarang? Panel restart beberapa detik.'))return;
+  spinBtn(btn,true);
+  try{
+    const d=await post('/api/settings/update',{});
+    $('updStat').textContent=d.error||(d.output+' — '+d.note+' Refresh halaman sebentar lagi.');
+    toast(d.error||'Update berjalan',!!d.error);
+  }catch(e){ $('updStat').textContent='Panel restart untuk update, refresh halaman sebentar lagi.'; }
+}
+async function sshAddKey(btn){
+  const key=$('sshKey').value.trim(); if(!key)return;
+  spinBtn(btn,true);
+  const d=await post('/api/settings/ssh/key',{key}); spinBtn(btn,false);
+  toast(d.error||'Public key ditambahkan',!!d.error);
+  if(!d.error){$('sshKey').value='';vSettings()}
+}
+
+
+/* ---------- Tunnel lengkap: token connector + cloudflared panel ---------- */
+vTunnel=async function(){
+  $('main').innerHTML=head('Tunnel','Cloudflare Tunnel: token connector, cloudflared, dan route')+
+    '<div id="tunBox">'+skel(3)+'</div>';
+  const d=await api('/api/tunnel/full'); if(view!=='tunnel')return;
+  window._tunRoutes=d.routes||[];
+  $('tunBox').innerHTML=
+  '<div class="card hero fadeup"><span class="dot'+(d.running?'':' down')+'" style="width:12px;height:12px"></span><div>'+
+    '<div class="big">cloudflared '+(d.running?'jalan':'tidak jalan')+'</div><div class="sub">'+
+    (d.managedPid?'dikelola panel · PID '+d.managedPid:d.external?'jalan dari aplikasi AndroidVPS':'belum ada proses cloudflared')+
+    (d.version?' · '+esc(d.version):'')+'</div></div><div class="spacer"></div>'+
+    (d.running?'<span class="badge">Terhubung</span>':'<span class="badge down">Mati</span>')+'</div>'+
+  '<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr))">'+
+  '<div class="card fadeup"><div class="lbl">Token connector</div>'+
+    (d.tokenSaved
+      ? '<span class="badge"><span class="dot" style="margin:0"></span>Token tersimpan</span><div class="sub">Isi token tidak pernah ditampilkan lagi. File 0600 di panel, tidak ikut backup.</div>'
+      : '<span class="badge warn">Belum ada token</span><div class="sub">Ambil di Cloudflare Zero Trust → Networks → Tunnels → Install connector, salin token setelah --token.</div>')+
+    '<input id="tunToken" type="password" placeholder="'+(d.tokenSaved?'Token baru untuk mengganti':'Tempel token connector')+'" style="width:100%;margin:12px 0">'+
+    '<div class="row" style="margin-bottom:0"><button class="btn primary" onclick="tunSaveToken(this)">'+(d.tokenSaved?'Ganti token':'Simpan token')+'</button>'+
+    (d.tokenSaved?'<button class="btn danger" onclick="tunDelToken()">Hapus token</button>':'')+'</div>'+
+    '<div class="muted" id="tunTokStat" style="margin-top:10px"></div></div>'+
+  '<div class="card fadeup"><div class="lbl">cloudflared</div>'+
+    (d.binary
+      ? '<div class="sub mono">'+esc(d.binary)+'</div><div class="sub">'+esc(d.version||'')+'</div>'
+      : '<div class="sub">Binary belum ada di Debian. Install resmi dari GitHub cloudflare/cloudflared ('+esc(d.arch)+') ke ~/panel/bin.</div>')+
+    '<div class="row" style="margin-bottom:0">'+
+    (d.binary?'':'<button class="btn primary" onclick="tunInstall(this)">Install cloudflared</button>')+
+    '<button class="btn" onclick="tunAct(this,\\'start\\')">Start</button>'+
+    '<button class="btn" onclick="tunAct(this,\\'restart\\')">Restart</button>'+
+    '<button class="btn danger" onclick="tunAct(this,\\'stop\\')">Stop</button>'+
+    '<button class="btn" onclick="tunLog(this)">Log</button></div>'+
+    '<div class="muted" id="tunActStat" style="margin-top:10px"></div></div></div>'+
+  '<pre id="tunLogOut" class="hide" style="margin-top:14px"></pre>'+
+  '<h3 class="sec">Route hostname → port (daftar lokal panel)</h3>'+
+  '<div class="card fadeup"><div class="row" style="margin-top:0">'+
+    '<input id="rtHost" placeholder="panel.domainkamu" style="flex:1;min-width:200px">'+
+    '<input id="rtPort" type="number" placeholder="8091" style="width:110px">'+
+    '<button class="btn primary" onclick="tunRouteSave(this)">Tambah route</button></div>'+
+    ((d.routes&&d.routes.length)
+      ? '<table><tr><th>Hostname</th><th>Service lokal</th><th></th></tr>'+d.routes.map(r=>
+        '<tr><td class="mono">'+esc(r.hostname)+'</td><td class="mono">http://127.0.0.1:'+r.port+'</td>'+
+        '<td><button class="btn sm" data-h="'+esc(r.hostname)+'" data-p="'+r.port+'" onclick="tunTestRoute(this)">Tes</button>'+
+        '<button class="btn sm danger" data-h="'+esc(r.hostname)+'" onclick="tunRouteDel(this)">Hapus</button></td></tr>').join('')+'</table>'
+      : '<div class="empty">Belum ada route lokal. Contoh: panel.domainkamu → 8091.</div>')+
+    '<div class="muted" id="rtStat" style="margin-top:10px"></div></div>'+
+  '<p class="muted" style="margin-top:14px">Jujur: daftar di atas adalah catatan/config lokal panel. Route publik yang benar-benar aktif diatur Cloudflare — buat hostname yang sama di dashboard Zero Trust (atau aplikasi AndroidVPS dengan API token) mengarah ke <span class="mono">http://localhost:&lt;port&gt;</span>. Panel tidak menyimpan API token Cloudflare.</p>'+
+  ((d.localRoutes&&d.localRoutes.length)
+    ? '<h3 class="sec">Route lokal terdeteksi (config/vhost)</h3><div class="tblwrap fadeup"><table><tr><th>Hostname / vhost</th><th>Service</th><th>Sumber</th></tr>'+
+      d.localRoutes.map(r=>'<tr><td class="mono">'+esc(r.hostname)+'</td><td class="mono">'+esc(r.service)+'</td><td class="muted mono">'+esc(r.source)+'</td></tr>').join('')+'</table></div>'
+    : '');
+};
+async function tunSaveToken(btn){
+  const token=$('tunToken').value.trim();
+  if(!token){toast('Tempel token dulu',true);return}
+  spinBtn(btn,true);
+  const d=await post('/api/tunnel/token',{token}); spinBtn(btn,false);
+  $('tunToken').value='';
+  toast(d.error||'Token tersimpan. Restart cloudflared untuk memakai token baru.',!!d.error);
+  if(!d.error)vTunnel();
+}
+function tunDelToken(){
+  if(!confirm('Hapus token connector? cloudflared panel dimatikan.'))return;
+  post('/api/tunnel/token/delete',{}).then(d=>{toast(d.error||'Token dihapus',!!d.error);vTunnel()});
+}
+async function tunInstall(btn){
+  if(!confirm('Download cloudflared resmi dari GitHub ke ~/panel/bin?'))return;
+  spinBtn(btn,true); $('tunActStat').textContent='Download cloudflared…';
+  const d=await post('/api/tunnel/install',{}); spinBtn(btn,false);
+  toast(d.error||('cloudflared terpasang: '+d.version),!!d.error);
+  if(!d.error)vTunnel(); else $('tunActStat').textContent=d.error;
+}
+async function tunAct(btn,action){
+  if(action==='stop'&&!confirm('Stop cloudflared panel? Route publik panel putus.'))return;
+  spinBtn(btn,true);
+  const d=await post('/api/tunnel/action',{action}); spinBtn(btn,false);
+  toast(d.error||('cloudflared '+action+(d.pid?' · PID '+d.pid:'')),!!d.error);
+  setTimeout(vTunnel,900);
+}
+async function tunLog(btn){
+  spinBtn(btn,true);
+  const d=await api('/api/tunnel/log'); spinBtn(btn,false);
+  const out=$('tunLogOut'); out.classList.remove('hide'); out.innerHTML=ansiHtml(d.content||'');
+  out.scrollIntoView({behavior:'smooth'});
+}
+async function tunRouteSave(btn){
+  spinBtn(btn,true);
+  const d=await post('/api/tunnel/routes/save',{hostname:$('rtHost').value.trim(),port:parseInt($('rtPort').value,10)||0});
+  spinBtn(btn,false);
+  toast(d.error||'Route lokal tersimpan — jangan lupa buat hostname sama di dashboard Cloudflare',!!d.error);
+  if(!d.error)vTunnel();
+}
+function tunRouteDel(btn){
+  if(!confirm('Hapus route lokal '+btn.dataset.h+'?'))return;
+  post('/api/tunnel/routes/delete',{hostname:btn.dataset.h}).then(d=>{toast(d.error||'Route dihapus',!!d.error);vTunnel()});
+}
+async function tunTestRoute(btn){
+  spinBtn(btn,true);
+  const d=await post('/api/tunnel/test',{hostname:btn.dataset.h,port:parseInt(btn.dataset.p,10)});
+  spinBtn(btn,false);
+  $('rtStat').textContent=btn.dataset.h+' — lokal: '+(d.local&&d.local.code?'HTTP '+d.local.code+' · '+d.local.ms+' ms':'tidak merespons')+
+    ' · publik: '+(d.public&&d.public.code?'HTTP '+d.public.code:'tidak merespons (route Cloudflare/DNS belum aktif)');
+}
+
+
+/* ---------- Status HP + keepalive ---------- */
+function battIcon(pct, charging){
+  const col=pct==null?'var(--sub)':pct>50?'#77C98B':pct>=20?'#E3A455':'#F06A6A';
+  const w=pct==null?0:Math.max(2,Math.round(22*pct/100));
+  return '<svg width="34" height="18" viewBox="0 0 34 18" fill="none"><rect x="1" y="2" width="27" height="14" rx="4" stroke="'+col+'" stroke-width="1.6"/>'+
+    '<rect x="3.5" y="4.5" width="'+w+'" height="9" rx="2" fill="'+col+'"/>'+
+    '<rect x="30" y="6" width="3" height="6" rx="1.5" fill="'+col+'"/>'+
+    (charging?'<path d="M16 3 L11 10 h4 L13 15 L20 8 h-4 z" fill="#0B0C0E"/>':'')+'</svg>';
+}
+async function loadPhone(){
+  let d; try{d=await api('/api/phone')}catch(e){return}
+  const side=$('sideBatt');
+  if(side)side.innerHTML=d.battery?battIcon(d.battery.percent,/charg/i.test(d.battery.status))+' '+d.battery.percent+'%':'';
+  const box=$('phoneBox'); if(!box||view!=='dash')return;
+  const b=d.battery;
+  const charging=b&&/charg/i.test(b.status)&&!/discharg/i.test(b.status);
+  const card=(l,v,sub)=>'<div class="card fadeup"><div class="lbl">'+l+'</div><div class="val" style="font-size:20px">'+v+'</div><div class="sub">'+sub+'</div></div>';
+  box.innerHTML='<h3 class="sec">Status HP</h3><div class="grid">'+
+    card('Baterai', b?battIcon(b.percent,charging)+' '+b.percent+'%':'—',
+      b?esc(b.status||'')+(b.tempC!=null?' · '+b.tempC+'°C':'')+(b.voltageV?' · '+b.voltageV+' V':'')+(b.currentMa?' · '+b.currentMa+' mA':'')
+        :'tidak terbaca dari Debian (proot memblokir sysfs baterai)')+
+    card('Sinyal / Wi-Fi', d.wireless?esc(d.wireless.levelDbm)+' dBm':'—',
+      d.wireless?'link quality '+esc(d.wireless.linkQuality)+' · '+esc(d.wireless.iface)
+        :(d.ifaces.length?'interface aktif, kualitas sinyal tidak terbaca dari Debian':'tidak terbaca dari Debian'))+
+    card('Jaringan', d.ifaces.length?esc(d.ifaces[0].ip):'—',
+      d.ifaces.map(x=>esc(x.name)+' '+esc(x.ip)).join(' · ')||'tidak ada interface IPv4')+
+    card('Throughput', d.throughput?'↓ '+d.throughput.downKBs+' KB/s':'—',
+      d.throughput?'↑ '+d.throughput.upKBs+' KB/s · total ↓ '+fmt(d.throughput.totalRx)+' ↑ '+fmt(d.throughput.totalTx)
+        :'menghitung dari polling berikutnya')+
+    card('Ping 1.1.1.1', d.pingMs!=null?d.pingMs+' ms':'—', d.pingMs!=null?'TCP 443, dicek maks tiap 30 detik':'tidak terjangkau / timeout')+
+    card('Suhu CPU', d.cpuTempC!=null?d.cpuTempC+'°C':'—', d.cpuTempC!=null?'thermal zone Debian':'tidak terbaca dari Debian')+
+    '</div>';
+}
+const _vDash2=vDash;
+vDash=async function(){
+  await _vDash2();
+  const sec=document.createElement('div'); sec.id='phoneBox';
+  sec.innerHTML='<h3 class="sec">Status HP</h3>'+skel(3);
+  const main=$('main'); const sum=$('sumSec');
+  if(sum&&sum.nextSibling)main.insertBefore(sec,sum.nextSibling); else main.appendChild(sec);
+  loadPhone();
+};
+setInterval(()=>{if(view==='dash')loadPhone()},15000);
+/* sidebar footer baterai */
+(function(){
+  const foot=document.querySelector('.sidefoot');
+  if(foot){const s=document.createElement('div');s.id='sideBatt';s.style.cssText='display:flex;align-items:center;gap:7px;margin-top:6px';foot.appendChild(s);loadPhone();}
+})();
+const _vSettings2=vSettings;
+vSettings=async function(){
+  await _vSettings2();
+  const grid=document.querySelector('#main .grid'); if(!grid)return;
+  const cardEl=document.createElement('div'); cardEl.className='card fadeup';
+  cardEl.innerHTML='<div class="lbl">Keepalive anti-stop</div><div class="sub" id="kaStat">Memeriksa…</div>'+
+    '<div class="row" style="margin-bottom:0"><button class="btn primary" id="kaOn">Nyalakan keepalive</button>'+
+    '<button class="btn danger" id="kaOff">Matikan</button></div>'+
+    '<div class="sub" style="margin-top:12px">Script di Debian cek panel + cloudflared + nginx tiap 30 detik, restart yang mati. '+
+    '<b>Tidak bisa</b> melawan Android yang membunuh aplikasi saat layar lock. Wajib di HP:<br>'+
+    '1. Aplikasi AndroidVPS → <b>Settings → Battery optimization → Request exemption</b> (Unrestricted)<br>'+
+    '2. Matikan battery saver vendor (Xiaomi/Samsung/Oppo/Vivo) + izinkan autostart/background<br>'+
+    '3. Colok charger. Foreground service + wake lock + Wi-Fi lock bawaan aplikasi aktif otomatis saat server start.</div>';
+  grid.appendChild(cardEl);
+  const refresh=async()=>{
+    const d=await api('/api/settings/keepalive');
+    $('kaStat').innerHTML=d.running?'<span class="badge"><span class="dot" style="margin:0"></span>Keepalive jalan · PID '+d.pid+'</span>'
+      :(d.installed?'<span class="badge down">Keepalive mati</span>':'<span class="badge warn">keepalive.sh belum terpasang, update panel</span>');
+  };
+  refresh();
+  $('kaOn').onclick=async ev=>{spinBtn(ev.target,true);const d=await post('/api/settings/keepalive',{on:true});spinBtn(ev.target,false);toast(d.error||'Keepalive nyala',!!d.error);refresh()};
+  $('kaOff').onclick=async()=>{if(!confirm('Matikan keepalive?'))return;const d=await post('/api/settings/keepalive',{on:false});toast(d.error||'Keepalive mati',!!d.error);refresh()};
+};
+
+
+/* ---------- Realtime SSE + mode root ---------- */
+let liveES=null, liveBackoff=1000, lastSyncMtime=null;
+function liveDot(on){
+  let el=$('liveDot');
+  if(!el){
+    const foot=document.querySelector('.sidefoot'); if(!foot)return;
+    el=document.createElement('div'); el.id='liveDot';
+    el.style.cssText='display:flex;align-items:center;gap:7px;margin-top:6px';
+    foot.appendChild(el);
+  }
+  el.innerHTML='<span class="dot'+(on?'':' down')+'" style="margin:0"></span>'+(on?'Live':'Offline');
+}
+function startLive(){
+  if(liveES||document.hidden)return;
+  liveES=new EventSource('/api/events');
+  liveES.addEventListener('stats',e=>{
+    liveBackoff=1000; liveDot(true);
+    try{
+      const d=JSON.parse(e.data);
+      const ss=$('sideStat');
+      if(ss)ss.textContent='Load '+d.load[0]+' · RAM '+fmt(d.ramTotal-d.ramUsed)+' bebas';
+      if(view==='dash'&&d.phone){
+        const side=$('sideBatt');
+        if(side&&d.phone.battery)side.innerHTML=battIcon(d.phone.battery.percent,/charg/i.test(d.phone.battery.status))+' '+d.phone.battery.percent+'%';
+        loadPhone();
+      }
+    }catch(err){}
+  });
+  liveES.addEventListener('status',e=>{
+    try{
+      const d=JSON.parse(e.data);
+      if(d.sync&&d.sync.mtime){
+        if(lastSyncMtime&&d.sync.mtime!==lastSyncMtime&&(view==='projects'||view==='services')){
+          toast('State APK berubah, memuat ulang'); render();
+        }
+        lastSyncMtime=d.sync.mtime;
+      }
+    }catch(err){}
+  });
+  liveES.onerror=()=>{
+    liveDot(false);
+    if(liveES){liveES.close();liveES=null}
+    setTimeout(startLive,liveBackoff);
+    liveBackoff=Math.min(15000,liveBackoff*2);
+  };
+}
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden){if(liveES){liveES.close();liveES=null}liveDot(false)}
+  else startLive();
+});
+startLive();
+/* log streaming: modal log refresh 1 detik selama terbuka */
+const _showLog=showLog;
+showLog=function(title,text,refetch){
+  _showLog(title,text);
+  if(!refetch)return;
+  const iv=setInterval(async()=>{
+    const box=document.querySelector('.modal pre');
+    if(!box){clearInterval(iv);return}
+    try{const d=await refetch(); box.textContent=d.log||d.text||box.textContent; box.scrollTop=box.scrollHeight}catch(e){}
+  },1000);
+};
+/* toggle mode root di Settings */
+const _vSettings3=vSettings;
+vSettings=async function(){
+  await _vSettings3();
+  const grid=document.querySelector('#main .grid'); if(!grid)return;
+  const c=document.createElement('div'); c.className='card fadeup';
+  c.innerHTML='<div class="lbl">Mode root (opsional)</div><div class="sub" id="rmStat">Memeriksa…</div>'+
+    '<div class="row" style="margin-bottom:0"><button class="btn primary" id="rmOn">Aktifkan mode root</button>'+
+    '<button class="btn danger" id="rmOff">Matikan</button></div>'+
+    '<div class="sub" style="margin-top:12px">Hanya untuk HP root. Bila aktif + su terdeteksi, keepalive menjalankan (tercatat di log): '+
+    'stay_on_while_plugged_in, whitelist doze com.karuhundeveloper.androidvps, RUN_IN_BACKGROUND allow, svc wifi enable. '+
+    'Prompt Magisk bisa muncul sekali: pilih Allow + ingat. DenyList tidak perlu. Battery Unrestricted tetap wajib. '+
+    'Alternatif tanpa root: Developer options → Stay awake while charging.</div>';
+  grid.appendChild(c);
+  const refresh=async()=>{
+    const d=await api('/api/settings/rootmode');
+    $('rmStat').innerHTML=(d.on?'<span class="badge">Mode root AKTIF</span>':'<span class="badge down">Mode root mati</span>')+
+      ' '+(d.suDetected?'<span class="badge">su Android terdeteksi</span>':'<span class="badge warn">su Android tidak terdeteksi dari Debian</span>');
+  };
+  refresh();
+  $('rmOn').onclick=async()=>{if(!confirm('Aktifkan mode root? Keepalive akan menjalankan perintah root tercatat di log.'))return;
+    const d=await post('/api/settings/rootmode',{on:true});toast(d.error||'Mode root aktif',!!d.error);refresh()};
+  $('rmOff').onclick=async()=>{const d=await post('/api/settings/rootmode',{on:false});toast(d.error||'Mode root mati',!!d.error);refresh()};
+};
 
 api('/api/stats').then(s=>{$('sideStat').textContent='Server jalan';$('sideHost').textContent=s.hostname+' · '+s.platform}).catch(()=>{});
 renderNav();go((location.hash||'#dash').slice(1) in {dash:1,services:1,projects:1,files:1,term:1,tunnel:1,settings:1}?(location.hash||'#dash').slice(1):'dash');
@@ -808,6 +2164,556 @@ const server = http.createServer(async (req, res) => {
     if ((p === '/api/panel/restart' || p === '/api/panel/stop') && req.method === 'POST') {
       json(res, 200, { ok: true });
       setTimeout(() => process.exit(0), 300);
+      return;
+    }
+    /* ----- v1.2 routes ----- */
+    if (p === '/api/summary') {
+      const [svcs, projs] = await Promise.all([svcList(), projectList(true)]);
+      const tun = await run('ps aux 2>/dev/null | grep [c]loudflared');
+      let panelLog = '';
+      try { panelLog = redactSecrets(await tailFile(path.join(PANEL_DIR, 'panel.log'), 20)); } catch (e) {}
+      return json(res, 200, {
+        servicesUp: svcs.filter(s => s.up).length, servicesTotal: svcs.length,
+        servicesDown: svcs.filter(s => s.installed && !s.up).map(s => s.name),
+        projects: projs.length, projectsRunning: projs.filter(x => x.running).length,
+        schedules: loadSchedules().filter(j => j.enabled).length + apkCronJobs().length,
+        tunnelUp: !!tun.out.trim(),
+        topDisk: projs.filter(x => x.disk).sort((a, b) => b.disk - a.disk).slice(0, 5)
+          .map(x => ({ name: x.name, disk: x.disk })),
+        panelLog
+      });
+    }
+    if (p === '/api/databases') return json(res, 200, await databasesInfo());
+    if (p === '/api/databases/create' && req.method === 'POST') {
+      const d = await readJson(req);
+      const name = String(d.name || ''), engine = d.engine;
+      if (!DB_NAME_RE.test(name)) return json(res, 400, { error: 'nama database hanya huruf/angka/underscore, maks 64' });
+      const password = crypto.randomBytes(12).toString('base64').replace(/[^A-Za-z0-9]/g, '').slice(0, 16);
+      if (engine === 'mariadb') {
+        const sql = 'CREATE DATABASE `' + name + '` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; ' +
+          "CREATE USER '" + name + "'@'localhost' IDENTIFIED BY '" + password + "'; " +
+          'GRANT ALL PRIVILEGES ON `' + name + '`.* TO \'' + name + '\'@\'localhost\'; FLUSH PRIVILEGES;';
+        const r = await mariaQuery(sql);
+        if (r.err) return json(res, 500, { error: 'gagal: ' + r.out.trim().slice(0, 300) });
+        return json(res, 200, { ok: true, user: name, password,
+          url: 'mysql://' + name + ':' + password + '@127.0.0.1:3306/' + name });
+      }
+      if (engine === 'postgresql') {
+        const r1 = await pgQuery("CREATE USER " + name + " WITH PASSWORD '" + password + "';");
+        if (r1.err) return json(res, 500, { error: 'gagal buat user: ' + r1.out.trim().slice(0, 300) });
+        const r2 = await pgQuery('CREATE DATABASE ' + name + ' OWNER ' + name + ';');
+        if (r2.err) return json(res, 500, { error: 'gagal buat database: ' + r2.out.trim().slice(0, 300) });
+        return json(res, 200, { ok: true, user: name, password,
+          url: 'postgresql://' + name + ':' + password + '@127.0.0.1:5432/' + name });
+      }
+      return json(res, 400, { error: 'engine tidak dikenal' });
+    }
+    if (p === '/api/databases/drop' && req.method === 'POST') {
+      const d = await readJson(req);
+      const name = String(d.name || '');
+      if (!DB_NAME_RE.test(name)) return json(res, 400, { error: 'nama tidak valid' });
+      if (d.confirm !== name) return json(res, 400, { error: 'konfirmasi ketik nama database tidak cocok' });
+      if (['mysql', 'information_schema', 'performance_schema', 'sys', 'postgres', 'template0', 'template1'].includes(name))
+        return json(res, 400, { error: 'database sistem tidak boleh dihapus' });
+      if (d.engine === 'mariadb') {
+        const r = await mariaQuery('DROP DATABASE IF EXISTS `' + name + "`; DROP USER IF EXISTS '" + name + "'@'localhost';");
+        if (r.err) return json(res, 500, { error: 'gagal: ' + r.out.trim().slice(0, 300) });
+        return json(res, 200, { ok: true });
+      }
+      if (d.engine === 'postgresql') {
+        const r = await pgQuery('DROP DATABASE IF EXISTS ' + name + ';');
+        if (r.err) return json(res, 500, { error: 'gagal: ' + r.out.trim().slice(0, 300) });
+        await pgQuery('DROP USER IF EXISTS ' + name + ';');
+        return json(res, 200, { ok: true });
+      }
+      return json(res, 400, { error: 'engine tidak dikenal' });
+    }
+    if (p === '/api/schedules') {
+      const jobs = loadSchedules();
+      return json(res, 200, { items: jobs, apkJobs: apkCronJobs(),
+        cronInstalled: fs.existsSync('/usr/sbin/cron') || !!process.env.PANEL_CRON_DIR });
+    }
+    if (p === '/api/schedules/save' && req.method === 'POST') {
+      const d = await readJson(req);
+      const name = String(d.name || '').trim().slice(0, 80);
+      const schedule = String(d.schedule || '').trim();
+      const command = String(d.command || '').trim();
+      if (!name || !command) return json(res, 400, { error: 'nama dan command wajib' });
+      if (!validCron(schedule)) return json(res, 400, { error: 'format cron tidak valid (5 field: menit jam tanggal bulan weekday)' });
+      const jobs = loadSchedules();
+      let job = d.id ? jobs.find(j => j.id === d.id) : null;
+      if (job) Object.assign(job, { name, schedule, command, cwd: String(d.cwd || '/root'), enabled: d.enabled !== false });
+      else { job = { id: crypto.randomBytes(4).toString('hex'), name, schedule, command,
+        cwd: String(d.cwd || '/root'), enabled: d.enabled !== false }; jobs.push(job); }
+      writeJsonFile(schedFile(), jobs);
+      const sync = syncCronFiles(jobs);
+      return json(res, 200, { ok: true, job, sync });
+    }
+    if (p === '/api/schedules/delete' && req.method === 'POST') {
+      const d = await readJson(req);
+      const jobs = loadSchedules().filter(j => j.id !== d.id);
+      writeJsonFile(schedFile(), jobs);
+      return json(res, 200, { ok: true, sync: syncCronFiles(jobs) });
+    }
+    if (p === '/api/schedules/run' && req.method === 'POST') {
+      const d = await readJson(req);
+      const job = loadSchedules().find(j => j.id === d.id);
+      if (!job) return json(res, 404, { error: 'job tidak ditemukan' });
+      fs.mkdirSync(path.join(PANEL_DIR, 'logs', 'jobs'), { recursive: true });
+      const r = await run(job.command, { cwd: fs.existsSync(job.cwd || '/root') ? job.cwd : '/root',
+        timeout: 60000, shell: '/bin/bash' });
+      const stamp = '== run now ' + new Date().toISOString() + '\n' + r.out + '\n';
+      fs.appendFileSync(path.join(PANEL_DIR, 'logs', 'jobs', job.id + '.log'), stamp);
+      return json(res, 200, { ok: true, output: r.out.slice(0, 8000) });
+    }
+    if (p === '/api/schedules/log') {
+      const id = String(u.searchParams.get('id') || '').replace(/[^A-Za-z0-9_-]/g, '');
+      try { return json(res, 200, { content: await tailFile(path.join(PANEL_DIR, 'logs', 'jobs', id + '.log'), 80) }); }
+      catch (e) { return json(res, 200, { content: '(belum ada log)' }); }
+    }
+    if (p === '/api/runtimes') return json(res, 200, { items: await runtimesInfo() });
+
+    if (p === '/api/projects/list') return json(res, 200, { items: await projectList(true),
+      nextPort: nextFreePort(loadManifest()) });
+    if (p === '/api/projects/create' && req.method === 'POST') {
+      const d = await readJson(req);
+      const name = String(d.name || '').trim();
+      const slug = slugify(d.slug || name);
+      const runtime = ['php', 'static', 'node', 'python', 'go', 'worker'].includes(d.runtime) ? d.runtime : 'static';
+      if (!name || !slug) return json(res, 400, { error: 'nama wajib' });
+      const manifest = loadManifest();
+      if (manifest.some(x => x.slug === slug)) return json(res, 400, { error: 'slug sudah dipakai: ' + slug });
+      let port = parseInt(d.port, 10) || nextFreePort(manifest);
+      if (runtime !== 'worker') {
+        if (port < 1024 || port > 65535 || RESERVED_PORTS.includes(port)) return json(res, 400, { error: 'port tidak valid / reserved' });
+        if (manifest.some(x => x.port === port)) return json(res, 400, { error: 'port sudah dipakai project lain' });
+      } else port = 0;
+      const dir = path.join(PROJECTS_ROOT, slug);
+      const gitUrl = String(d.gitUrl || '').trim();
+      let note = '';
+      if (gitUrl) {
+        if (!/^(https?:\/\/|git@)/.test(gitUrl)) return json(res, 400, { error: 'git URL tidak valid' });
+        fs.mkdirSync(PROJECTS_ROOT, { recursive: true });
+        const r = await run('git clone --depth 1 ' + shQ(gitUrl) + ' ' + shQ(dir) + ' 2>&1',
+          { timeout: 120000, shell: '/bin/bash' });
+        if (r.err) return json(res, 500, { error: 'git clone gagal: ' + r.out.trim().slice(-400) });
+        note = 'git clone selesai';
+      } else starterFiles(dir, runtime, name);
+      const proj = { id: crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(8).toString('hex'),
+        name, slug, runtime, version: String(d.version || ''), path: dir,
+        webRoot: String(d.webRoot || (runtime === 'php' ? 'public' : '.')),
+        command: String(d.command || ''), port,
+        mode: runtime === 'worker' ? 'supervisor' : ((runtime === 'static' || runtime === 'php') ? 'site' : 'direct'),
+        enabled: false, gitUrl, createdAt: Date.now(), storage: 'internal' };
+      manifest.push(proj); saveManifest(manifest);
+      return json(res, 200, { ok: true, project: proj, note });
+    }
+    if (p === '/api/projects/update' && req.method === 'POST') {
+      const d = await readJson(req);
+      const manifest = loadManifest();
+      const proj = manifest.find(x => x.id === d.id);
+      if (!proj) return json(res, 404, { error: 'project tidak ada di manifest panel (adopsi dulu)' });
+      const wasRunning = !!projRunning(proj);
+      if (wasRunning) stopProject(proj);
+      if (d.name) proj.name = String(d.name).trim().slice(0, 80);
+      if (d.port != null && proj.runtime !== 'worker') {
+        const port = parseInt(d.port, 10);
+        if (port < 1024 || port > 65535 || RESERVED_PORTS.includes(port)) return json(res, 400, { error: 'port tidak valid / reserved' });
+        if (manifest.some(x => x.id !== proj.id && x.port === port)) return json(res, 400, { error: 'port sudah dipakai' });
+        proj.port = port;
+      }
+      if (d.command != null) proj.command = String(d.command);
+      if (d.webRoot != null) proj.webRoot = String(d.webRoot) || '.';
+      if (d.version != null) proj.version = String(d.version);
+      saveManifest(manifest);
+      let note = '';
+      if (wasRunning) { const r = await startProject(proj); note = r.error || 'project dinyalakan ulang dengan setting baru'; }
+      return json(res, 200, { ok: true, project: proj, note });
+    }
+    if (p === '/api/projects/adopt' && req.method === 'POST') {
+      const d = await readJson(req);
+      const dir = normPath(d.path);
+      if (!fs.existsSync(dir)) return json(res, 404, { error: 'folder tidak ada' });
+      const manifest = loadManifest();
+      if (manifest.some(x => x.path === dir)) return json(res, 400, { error: 'sudah ada di manifest' });
+      const runtime = detectType(dir);
+      const proj = { id: crypto.randomBytes(8).toString('hex'), name: path.basename(dir), slug: slugify(path.basename(dir)),
+        runtime, version: '', path: dir, webRoot: fs.existsSync(path.join(dir, 'public/index.php')) ? 'public' : '.',
+        command: '', port: runtime === 'worker' ? 0 : nextFreePort(manifest),
+        mode: (runtime === 'static' || runtime === 'php') ? 'site' : 'direct',
+        enabled: false, gitUrl: '', createdAt: Date.now(), storage: dir.startsWith('/mnt/projects') ? 'shared' : 'internal' };
+      manifest.push(proj); saveManifest(manifest);
+      return json(res, 200, { ok: true, project: proj });
+    }
+    if (p === '/api/projects/action' && req.method === 'POST') {
+      const d = await readJson(req);
+      const manifest = loadManifest();
+      const proj = manifest.find(x => x.id === d.id);
+      if (!proj) return json(res, 404, { error: 'project tidak ada di manifest panel (adopsi dulu)' });
+      if (d.action === 'start') {
+        const r = await startProject(proj);
+        if (!r.error) { proj.enabled = true; saveManifest(manifest); }
+        return json(res, r.error ? 500 : 200, r);
+      }
+      if (d.action === 'stop') { const r = stopProject(proj); proj.enabled = false; saveManifest(manifest); return json(res, 200, r); }
+      if (d.action === 'restart') {
+        stopProject(proj); await new Promise(r => setTimeout(r, 600));
+        const r = await startProject(proj); proj.enabled = true; saveManifest(manifest);
+        return json(res, r.error ? 500 : 200, r);
+      }
+      if (d.action === 'vhost') return json(res, 200, { content: vhostText(proj) });
+      return json(res, 400, { error: 'aksi tidak dikenal' });
+    }
+    if (p === '/api/projects/delete' && req.method === 'POST') {
+      const d = await readJson(req);
+      const manifest = loadManifest();
+      const proj = manifest.find(x => x.id === d.id);
+      if (!proj) return json(res, 404, { error: 'project tidak ditemukan' });
+      if (d.confirm !== proj.name) return json(res, 400, { error: 'konfirmasi ketik nama project tidak cocok' });
+      stopProject(proj);
+      saveManifest(manifest.filter(x => x.id !== proj.id));
+      let note = 'dilepas dari daftar, folder tetap ada';
+      if (d.deleteFolder) {
+        const root = path.resolve(PROJECTS_ROOT);
+        if (!path.resolve(proj.path).startsWith(root + path.sep))
+          return json(res, 400, { error: 'folder di luar ' + PROJECTS_ROOT + ', tidak dihapus dari panel' });
+        await fs.promises.rm(proj.path, { recursive: true, force: true });
+        note = 'folder project dihapus';
+      }
+      return json(res, 200, { ok: true, note });
+    }
+    if (p === '/api/projects/log') {
+      const slug = slugify(u.searchParams.get('slug') || '');
+      try { return json(res, 200, { content: await tailFile(projLogFile(slug), 200) }); }
+      catch (e) {
+        try { return json(res, 200, { content: await tailFile('/root/.avps/logs/' + slug + '.log', 200) }); }
+        catch (e2) { return json(res, 200, { content: '(belum ada log project ini)' }); }
+      }
+    }
+    if (p === '/api/projects/manifest') {
+      res.writeHead(200, { 'Content-Type': 'application/json',
+        'Content-Disposition': 'attachment; filename="androidvps-projects-manifest.json"' });
+      return res.end(JSON.stringify(loadManifest(), null, 2));
+    }
+    if (p === '/api/projects/import' && req.method === 'POST') {
+      const d = await readJson(req);
+      let imported; try { imported = JSON.parse(String(d.text || '')); } catch (e) { return json(res, 400, { error: 'JSON tidak valid' }); }
+      if (!Array.isArray(imported) || !imported.length) return json(res, 400, { error: 'manifest kosong / bukan array' });
+      for (const x of imported) {
+        if (!x.name || !x.slug || !/^[a-z0-9][a-z0-9-]{0,47}$/.test(x.slug))
+          return json(res, 400, { error: 'manifest punya project tanpa nama/folder valid' });
+        x.path = x.path && (x.path.startsWith(PROJECTS_ROOT + '/') || x.path.startsWith('/mnt/projects/'))
+          ? x.path : path.join(PROJECTS_ROOT, x.slug);
+        x.id = x.id || crypto.randomBytes(8).toString('hex');
+      }
+      const ports = imported.filter(x => x.mode !== 'supervisor').map(x => x.port);
+      if (ports.some(x => x < 1024 || x > 65535 || RESERVED_PORTS.includes(x)))
+        return json(res, 400, { error: 'manifest punya port invalid/reserved' });
+      if (new Set(ports).size !== ports.length) return json(res, 400, { error: 'dua project pakai port sama' });
+      saveManifest(imported);
+      return json(res, 200, { ok: true, count: imported.length });
+    }
+
+    if (p === '/api/tunnel/routes') return json(res, 200, { items: tunnelRoutes() });
+    if (p === '/api/tunnel/test' && req.method === 'POST') {
+      const d = await readJson(req);
+      const port = parseInt(d.port, 10);
+      const out = { local: null, public: null };
+      if (port) out.local = await httpProbe(port, 2000);
+      const host = String(d.hostname || '').trim();
+      if (/^[a-z0-9.-]+$/i.test(host)) {
+        out.public = await new Promise(resolve => {
+          const rq = https.get({ host, path: '/', timeout: 5000 }, rs => { rs.resume(); resolve({ code: rs.statusCode }); });
+          rq.on('timeout', () => { rq.destroy(); resolve({ code: 0 }); });
+          rq.on('error', () => resolve({ code: 0 }));
+        });
+      }
+      return json(res, 200, out);
+    }
+
+    if (p === '/api/files/search') {
+      const dir = normPath(u.searchParams.get('path'));
+      const q = String(u.searchParams.get('q') || '').toLowerCase();
+      if (!q) return json(res, 400, { error: 'kata cari kosong' });
+      const r = await run('find ' + shQ(dir) + ' -maxdepth 4 -iname ' + shQ('*' + q + '*') +
+        ' -not -path "*/node_modules/*" 2>/dev/null | head -100', { timeout: 15000, shell: '/bin/bash' });
+      const items = [];
+      for (const line of r.out.split('\n').filter(Boolean)) {
+        try { const st = fs.statSync(line); items.push({ name: path.basename(line), path: line,
+          dir: st.isDirectory(), size: st.size, mtime: st.mtime.toISOString().slice(0, 16).replace('T', ' ') }); } catch (e) {}
+      }
+      return json(res, 200, { items });
+    }
+    if (p === '/api/files/props') {
+      const file = normPath(u.searchParams.get('path'));
+      const st = await fs.promises.stat(file);
+      return json(res, 200, { path: file, dir: st.isDirectory(), size: st.size,
+        mode: '0' + (st.mode & 0o777).toString(8), mtime: st.mtime.toISOString(),
+        disk: st.isDirectory() ? await duBytes(file) : null });
+    }
+    if (p === '/api/files/chmod' && req.method === 'POST') {
+      const d = await readJson(req);
+      if (!/^0?[0-7]{3}$/.test(String(d.mode || ''))) return json(res, 400, { error: 'mode harus oktal, mis. 755' });
+      await fs.promises.chmod(normPath(d.path), parseInt(d.mode, 8));
+      return json(res, 200, { ok: true });
+    }
+    if (p === '/api/files/new' && req.method === 'POST') {
+      const d = await readJson(req);
+      const file = normPath(d.path);
+      if (fs.existsSync(file)) return json(res, 400, { error: 'file sudah ada' });
+      await fs.promises.writeFile(file, '');
+      return json(res, 200, { ok: true });
+    }
+    if (p === '/api/files/compress' && req.method === 'POST') {
+      const d = await readJson(req);
+      const target = normPath(d.path);
+      const parent = path.dirname(target), base = path.basename(target);
+      const dest = path.join(parent, base + '.tar.gz');
+      const r = await run('tar -czf ' + shQ(dest) + ' --exclude=node_modules --exclude=vendor --exclude=.git -C ' +
+        shQ(parent) + ' ' + shQ(base) + ' 2>&1', { timeout: 120000, shell: '/bin/bash' });
+      if (r.err) return json(res, 500, { error: 'kompres gagal: ' + r.out.trim().slice(-300) });
+      const st = await fs.promises.stat(dest);
+      return json(res, 200, { ok: true, dest, size: st.size });
+    }
+    if (p === '/api/files/extract' && req.method === 'POST') {
+      const d = await readJson(req);
+      const archive = normPath(d.path);
+      const destDir = normPath(d.dest || path.dirname(archive));
+      const isZip = /\.zip$/i.test(archive);
+      const listCmd = isZip ? 'unzip -Z1 ' + shQ(archive) : 'tar -tzf ' + shQ(archive);
+      const lr = await run(listCmd + ' 2>&1 | head -2000', { timeout: 30000, shell: '/bin/bash' });
+      if (lr.err) return json(res, 500, { error: 'arsip tidak terbaca: ' + lr.out.trim().slice(-300) });
+      for (const entry of lr.out.split('\n').filter(Boolean)) {
+        if (entry.startsWith('/') || entry.split('/').includes('..'))
+          return json(res, 400, { error: 'arsip ditolak: entri path traversal ' + entry });
+      }
+      fs.mkdirSync(destDir, { recursive: true });
+      const cmd = isZip ? 'unzip -o ' + shQ(archive) + ' -d ' + shQ(destDir)
+        : 'tar -xzf ' + shQ(archive) + ' -C ' + shQ(destDir);
+      const r = await run(cmd + ' 2>&1 | tail -5', { timeout: 120000, shell: '/bin/bash' });
+      if (r.err) return json(res, 500, { error: 'ekstrak gagal: ' + r.out.trim().slice(-300) });
+      return json(res, 200, { ok: true, dest: destDir });
+    }
+
+    if (p === '/api/settings/backup') {
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+      res.writeHead(200, { 'Content-Type': 'application/gzip',
+        'Content-Disposition': 'attachment; filename="androidvps-panel-backup-' + stamp + '.tar.gz"' });
+      const tar = spawn('tar', ['-czf', '-', '--exclude=.panel-token', '--exclude=.tunnel-token', '--exclude=panel.log',
+        '--exclude=logs', '--exclude=run', '-C', path.dirname(PANEL_DIR), path.basename(PANEL_DIR)]);
+      tar.stdout.pipe(res);
+      tar.on('error', () => { try { res.end(); } catch (e) {} });
+      return;
+    }
+    if (p === '/api/settings/restore' && req.method === 'POST') {
+      const tmp = path.join(PANEL_DIR, '.restore-upload.tar.gz');
+      let n = 0; const ws = fs.createWriteStream(tmp);
+      await new Promise((resolve, reject) => {
+        req.on('data', c => { n += c.length; if (n > MAX_UPLOAD) { ws.destroy(); reject(new Error('arsip >100MB')); req.destroy(); } });
+        req.pipe(ws); ws.on('finish', resolve); ws.on('error', reject);
+      }).catch(e => { throw e; });
+      const lr = await run('tar -tzf ' + shQ(tmp) + ' 2>&1 | head -2000', { timeout: 30000, shell: '/bin/bash' });
+      if (lr.err) { fs.unlink(tmp, () => {}); return json(res, 400, { error: 'arsip tidak terbaca' }); }
+      const allowed = /(^|\/)(projects\.json|schedules\.json|start\.sh|stop\.sh)$|(^|\/)vhosts\/[^/]+\.conf$|(^|\/)jobs\/[^/]+\.sh$/;
+      const entries = lr.out.split('\n').filter(Boolean);
+      for (const entry of entries) {
+        if (entry.startsWith('/') || entry.split('/').includes('..')) {
+          fs.unlink(tmp, () => {});
+          return json(res, 400, { error: 'restore ditolak: entri path traversal ' + entry });
+        }
+      }
+      const staging = path.join(PANEL_DIR, '.restore-staging');
+      await fs.promises.rm(staging, { recursive: true, force: true });
+      fs.mkdirSync(staging, { recursive: true });
+      const xr = await run('tar -xzf ' + shQ(tmp) + ' -C ' + shQ(staging) + ' 2>&1', { timeout: 60000, shell: '/bin/bash' });
+      fs.unlink(tmp, () => {});
+      if (xr.err) return json(res, 500, { error: 'ekstrak restore gagal' });
+      let restored = 0;
+      const walk = dir => {
+        for (const name of fs.readdirSync(dir)) {
+          const full = path.join(dir, name);
+          if (fs.statSync(full).isDirectory()) walk(full);
+          else if (allowed.test(full.slice(staging.length))) {
+            const rel = full.slice(staging.length).replace(/^\//, '');
+            const parts = rel.split('/');
+            const destRel = parts.length > 1 && parts[0] !== 'vhosts' && parts[0] !== 'jobs'
+              ? parts.slice(1).join('/') : rel;
+            const dest = path.join(PANEL_DIR, destRel);
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            fs.copyFileSync(full, dest); restored++;
+          }
+        }
+      };
+      walk(staging);
+      await fs.promises.rm(staging, { recursive: true, force: true });
+      return json(res, 200, { ok: true, restored,
+        note: 'hanya manifest/jadwal/vhost/job yang direstore; token + server.js tidak disentuh' });
+    }
+    if (p === '/api/settings/logs') {
+      try { return json(res, 200, { content: redactSecrets(await tailFile(path.join(PANEL_DIR, 'panel.log'), 200)) }); }
+      catch (e) { return json(res, 200, { content: '(panel.log belum ada)' }); }
+    }
+    if (p === '/api/settings/diagnostics') {
+      const s = await stats(); const svcs = await svcList();
+      let log = ''; try { log = redactSecrets(await tailFile(path.join(PANEL_DIR, 'panel.log'), 100)); } catch (e) {}
+      const text = 'AndroidVPS Panel diagnostics ' + new Date().toISOString() + '\npanel ' + PANEL_VERSION +
+        ' node ' + process.version + '\n' + JSON.stringify(s, null, 2) + '\nservices:\n' +
+        svcs.map(x => x.name + ': ' + (x.up ? 'jalan' : x.installed ? 'mati' : 'tidak terpasang')).join('\n') +
+        '\npanel.log (100 baris terakhir):\n' + log + '\n';
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="androidvps-panel-diagnostics.txt"' });
+      return res.end(text);
+    }
+    if (p === '/api/settings/update-check') {
+      const remote = await new Promise(resolve => {
+        const rq = https.get({ host: 'raw.githubusercontent.com',
+          path: '/rqzaa/androidvps-panel/main/server.js', timeout: 8000,
+          headers: { 'User-Agent': 'androidvps-panel' } }, rs => {
+          let data = ''; rs.on('data', c => { if (data.length < 200000) data += c; });
+          rs.on('end', () => resolve(data));
+        });
+        rq.on('timeout', () => { rq.destroy(); resolve(''); });
+        rq.on('error', () => resolve(''));
+      });
+      const m = /PANEL_VERSION = '([\d.]+)'/.exec(remote);
+      if (!m) return json(res, 200, { ok: false, current: PANEL_VERSION,
+        note: 'tidak bisa cek GitHub (offline / repo belum terjangkau)' });
+      return json(res, 200, { ok: true, current: PANEL_VERSION, latest: m[1],
+        updateAvailable: m[1] !== PANEL_VERSION,
+        command: 'cd ~/androidvps-panel && git pull && bash install.sh' });
+    }
+    if (p === '/api/settings/update' && req.method === 'POST') {
+      const repoDir = process.env.PANEL_REPO_DIR || path.join(os.homedir(), 'androidvps-panel');
+      if (!fs.existsSync(path.join(repoDir, '.git')))
+        return json(res, 400, { error: 'folder repo ~/androidvps-panel tidak ada, update manual: git clone/pull lalu bash install.sh' });
+      const r = await run('git -C ' + shQ(repoDir) + ' pull --ff-only 2>&1 | tail -5',
+        { timeout: 90000, shell: '/bin/bash' });
+      if (r.err) return json(res, 500, { error: 'git pull gagal: ' + r.out.trim().slice(-400) });
+      json(res, 200, { ok: true, output: r.out.trim(), note: 'install + restart panel…' });
+      setTimeout(() => {
+        const child = spawn('/bin/bash', ['-c', 'sleep 1; bash ' + shQ(path.join(repoDir, 'install.sh'))],
+          { detached: true, stdio: 'ignore' });
+        child.unref(); process.exit(0);
+      }, 400);
+      return;
+    }
+    if (p === '/api/settings/ssh') {
+      let port = 2222, passwordAuth = 'tidak terbaca';
+      try {
+        const cfg = fs.readFileSync('/etc/ssh/sshd_config', 'utf8');
+        const pm = /^\s*Port\s+(\d+)/m.exec(cfg); if (pm) port = parseInt(pm[1], 10);
+        const am = /^\s*PasswordAuthentication\s+(\w+)/m.exec(cfg); if (am) passwordAuth = am[1];
+      } catch (e) {}
+      let keys = 0;
+      try { keys = fs.readFileSync('/root/.ssh/authorized_keys', 'utf8').split('\n').filter(l => l.trim()).length; } catch (e) {}
+      return json(res, 200, { installed: fs.existsSync('/usr/sbin/sshd'), port, passwordAuth, authorizedKeys: keys });
+    }
+    if (p === '/api/settings/ssh/key' && req.method === 'POST') {
+      const d = await readJson(req);
+      const key = String(d.key || '').trim();
+      if (!/^(ssh-(rsa|ed25519|ecdsa)|ecdsa-sha2-nistp\d+|sk-ssh-ed25519@openssh\.com)\s+[A-Za-z0-9+/=]+/.test(key))
+        return json(res, 400, { error: 'format public key tidak valid' });
+      fs.mkdirSync('/root/.ssh', { recursive: true, mode: 0o700 });
+      fs.appendFileSync('/root/.ssh/authorized_keys', key + '\n', { mode: 0o600 });
+      return json(res, 200, { ok: true });
+    }
+    if (p === '/api/tunnel/full') {
+      const st = await tunnelStatus();
+      return json(res, 200, Object.assign(st, { routes: readJsonFile(tunnelRoutesFile(), []),
+        localRoutes: tunnelRoutes() }));
+    }
+    if (p === '/api/tunnel/token' && req.method === 'POST') {
+      const d = await readJson(req);
+      const token = String(d.token || '').trim();
+      if (token.length < 20 || /\s/.test(token)) return json(res, 400, { error: 'token connector tidak valid (terlalu pendek / ada spasi)' });
+      fs.mkdirSync(PANEL_DIR, { recursive: true });
+      fs.writeFileSync(tunnelTokenFile(), token + '\n', { mode: 0o600 });
+      return json(res, 200, { ok: true, tokenSaved: true });
+    }
+    if (p === '/api/tunnel/token/delete' && req.method === 'POST') {
+      stopTunnel();
+      try { fs.unlinkSync(tunnelTokenFile()); } catch (e) {}
+      return json(res, 200, { ok: true, tokenSaved: false });
+    }
+    if (p === '/api/tunnel/install' && req.method === 'POST') {
+      const r = await installCloudflared();
+      return json(res, r.error ? 500 : 200, r);
+    }
+    if (p === '/api/tunnel/action' && req.method === 'POST') {
+      const d = await readJson(req);
+      if (d.action === 'start') { const r = startTunnel(); return json(res, r.error ? 400 : 200, r); }
+      if (d.action === 'stop') return json(res, 200, stopTunnel());
+      if (d.action === 'restart') {
+        stopTunnel(); await new Promise(r => setTimeout(r, 800));
+        const r = startTunnel(); return json(res, r.error ? 400 : 200, r);
+      }
+      return json(res, 400, { error: 'aksi tidak dikenal' });
+    }
+    if (p === '/api/tunnel/log') {
+      try { return json(res, 200, { content: redactSecrets(await tailFile(tunnelLogFile(), 120)) }); }
+      catch (e) { return json(res, 200, { content: '(belum ada log cloudflared panel)' }); }
+    }
+    if (p === '/api/tunnel/routes/save' && req.method === 'POST') {
+      const d = await readJson(req);
+      const hostname = String(d.hostname || '').trim().toLowerCase();
+      const port = parseInt(d.port, 10);
+      if (!/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/.test(hostname) || !hostname.includes('.'))
+        return json(res, 400, { error: 'hostname tidak valid' });
+      if (!port || port < 1024 || port > 65535) return json(res, 400, { error: 'port 1024-65535' });
+      if ([3306, 5432, 2019].includes(port)) return json(res, 400, { error: 'port database/admin tidak boleh dipublikasikan' });
+      const routes = readJsonFile(tunnelRoutesFile(), []).filter(r => r.hostname !== hostname);
+      routes.push({ hostname, port });
+      writeJsonFile(tunnelRoutesFile(), routes);
+      return json(res, 200, { ok: true, routes });
+    }
+    if (p === '/api/tunnel/routes/delete' && req.method === 'POST') {
+      const d = await readJson(req);
+      const routes = readJsonFile(tunnelRoutesFile(), []).filter(r => r.hostname !== d.hostname);
+      writeJsonFile(tunnelRoutesFile(), routes);
+      return json(res, 200, { ok: true, routes });
+    }
+    if (p === '/api/phone') return json(res, 200, await phoneStatus());
+    if (p === '/api/settings/keepalive' && req.method === 'GET') {
+      return json(res, 200, { running: !!keepalivePid(), pid: keepalivePid() || null,
+        installed: fs.existsSync(path.join(PANEL_DIR, 'keepalive.sh')) });
+    }
+    if (p === '/api/settings/keepalive' && req.method === 'POST') {
+      const d = await readJson(req);
+      if (d.on) {
+        if (keepalivePid()) return json(res, 200, { ok: true, running: true });
+        const script = path.join(PANEL_DIR, 'keepalive.sh');
+        if (!fs.existsSync(script)) return json(res, 400, { error: 'keepalive.sh belum ada, update panel dulu (git pull + install.sh)' });
+        const child = spawn('/bin/bash', [script], { detached: true, stdio: 'ignore',
+          env: Object.assign({}, process.env, { PANEL_DIR, PANEL_PORT: String(PORT) }) });
+        child.unref();
+        return json(res, 200, { ok: true, running: true, pid: child.pid });
+      }
+      const pid = keepalivePid();
+      if (pid) { try { process.kill(pid, 'SIGTERM'); } catch (e) {} }
+      return json(res, 200, { ok: true, running: false });
+    }
+    if (p === '/api/sync') return json(res, 200, syncState());
+    if (p === '/api/settings/rootmode' && req.method === 'GET') {
+      return json(res, 200, { on: rootModeOn(), suDetected: !!androidSu(), package: APK_PACKAGE });
+    }
+    if (p === '/api/settings/rootmode' && req.method === 'POST') {
+      const d = await readJson(req);
+      const flag = path.join(PANEL_DIR, '.root-mode');
+      if (d.on) fs.writeFileSync(flag, 'on\n', { mode: 0o600 }); else { try { fs.unlinkSync(flag); } catch (e) {} }
+      return json(res, 200, { ok: true, on: rootModeOn(), suDetected: !!androidSu() });
+    }
+    if (p === '/api/events') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache',
+        Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+      sseClients.add(res);
+      let alive = true;
+      const sendStats = async () => { if (alive) sseSend(res, 'stats', await liveStats().catch(() => ({}))); };
+      const sendStatus = async () => { if (alive) sseSend(res, 'status', await liveStatus().catch(() => ({}))); };
+      sendStats(); sendStatus();
+      const i1 = setInterval(sendStats, 2000);
+      const i2 = setInterval(sendStatus, 5000);
+      const i3 = setInterval(() => { if (alive) { try { res.write(': heartbeat\n\n'); } catch (e) {} } }, 15000);
+      req.on('close', () => { alive = false; clearInterval(i1); clearInterval(i2); clearInterval(i3); sseClients.delete(res); });
       return;
     }
     return json(res, 404, { error: 'tidak ditemukan' });
