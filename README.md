@@ -5,12 +5,36 @@ HP cukup menjalankan aplikasi AndroidVPS saja; pengelolaan dari browser PC.
 Tidak perlu rombak APK.
 
 ## Fitur
-- Dashboard: load CPU, RAM, swap, disk, proses teratas, port listen, uptime panel.
-- File manager: browse dari `/root` sampai `/`, edit file teks (maks 2 MB), download,
-  upload (maks 100 MB, streaming), buat folder, rename, hapus (konfirmasi), tail 200 baris log.
-- Terminal (command runner): perintah sekali jalan, timeout 30 detik, `cd` persisten.
-  **Bukan PTY penuh** — program interaktif (nano, top) tidak jalan di sini; pakai SSH/terminal aplikasi untuk itu.
+Tampilan + menu meniru aplikasi AndroidVPS (sidebar Dashboard, Services, Projects,
+File, Terminal, Tunnel, Settings; palet ink/surface/aksen oranye APK).
+- Dashboard: status server, load CPU + sparkline, RAM/swap/disk dengan progress bar,
+  health check HTTP lokal (nginx/node/panel), proses teratas, port listen, uptime panel.
+- Services: nginx, PHP-FPM, Node app, MariaDB, PostgreSQL, OpenSSH, cloudflared, panel —
+  status jalan/mati/tidak terpasang. Aksi hanya yang aman & jelas di proot
+  (nginx reload/test, restart via init script bila ada, restart panel), dengan konfirmasi.
+  Yang tidak bisa ditulis jujur "tidak tersedia di panel — pakai aplikasi".
+- Projects: scan ~/ , /var/www/html, folder projects; tipe terdeteksi
+  (Node/PHP/Static/Python/Go) + port dari package.json; buka di File manager / terminal.
+- File manager: browse dari `/root` sampai `/`, breadcrumb, edit file teks (maks 2 MB),
+  download, upload (maks 100 MB, streaming), buat folder, rename, hapus (konfirmasi),
+  tail 200 baris log (warna ANSI dirender).
+- Terminal gaya APK: header "Terminal · Debian · bash", tombol ekstra
+  Esc/Tab/Ctrl L/Ctrl Z/Ctrl D/Ctrl C, riwayat perintah (panah atas/bawah),
+  autocomplete perintah umum (Tab), ukuran font +/-, prompt hijau, warna ANSI
+  dirender jadi HTML (bukan kode mentah), `TERM=xterm-256color`.
+  **Bukan PTY penuh** — program interaktif (nano, top) tidak jalan di sini;
+  Ctrl Z/D tidak bisa menghentikan proses; pakai SSH/terminal aplikasi untuk itu.
+- Tunnel: status proses cloudflared + panduan route hostname → localhost:8091.
+  Token tunnel tidak pernah ditampilkan.
+- Settings: ganti token panel dari UI (token lama wajib, berlaku setelah restart panel),
+  info versi panel/Node/Debian, restart/stop panel.
 - Login token + cookie HttpOnly. UI dark, tanpa CDN, jalan offline.
+
+## Yang tetap di aplikasi AndroidVPS
+Panel web tidak punya kontrol Android, jadi ini **tidak** bisa dari panel dan
+ditandai "di aplikasi" di UI: install stack/runtime, buat/edit proyek + vhost,
+database manager, jadwal cron, backup, battery/Wi-Fi lock, edit route/token
+Cloudflare, dan update APK. Panel bukan paritas penuh APK.
 
 ## Install (di terminal AndroidVPS)
 ```bash
@@ -34,7 +58,8 @@ Tanpa tunnel, panel hanya bisa dibuka dari jaringan lokal: `http://<IP-HP>:8091`
 ## Keamanan
 - Panel ini **root-access by design**: siapa pun yang punya token bisa membaca/menulis
   semua file dan menjalankan perintah sebagai root di Debian HP. Jaga token seperti password.
-- Ganti token: hapus `~/panel/.panel-token`, restart panel, token baru dibuat.
+- Ganti token: menu Settings di panel (token lama wajib) lalu restart panel,
+  atau hapus `~/panel/.panel-token` dan restart panel untuk token acak baru.
 - Jangan expose port 8091 langsung ke internet tanpa tunnel/HTTPS.
 
 ## Stop / restart
