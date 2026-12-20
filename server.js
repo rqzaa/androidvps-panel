@@ -8,7 +8,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const net = require('net');
-const PANEL_VERSION = '1.3.1';
+const PANEL_VERSION = '1.3.2';
 const { exec, execFile } = require('child_process');
 
 const PORT = parseInt(process.env.PANEL_PORT || '8091', 10);
@@ -216,19 +216,151 @@ async function projectList(withDisk) {
   items.sort((a, b) => a.name.localeCompare(b.name));
   return items;
 }
-function nextFreePort(manifest) {
+const RESERVED_PORT_NAMES = { 8080: 'nginx', 3000: 'demo app bawaan stack', 2222: 'SSH', 3306: 'MariaDB', 5432: 'PostgreSQL', 2019: 'Caddy' };
+function portListening(port) {
+  return new Promise(resolve => {
+    const srv = require('net').createServer();
+    srv.once('error', () => resolve(true));
+    srv.listen(port, '0.0.0.0', () => srv.close(() => resolve(false)));
+  });
+}
+async function nextFreePort(manifest) {
   const used = new Set(manifest.map(p => p.port).concat(RESERVED_PORTS));
-  for (let port = 8081; port < 65535; port++) if (!used.has(port)) return port;
+  for (let port = 8081; port <= 8999; port++) {
+    if (used.has(port)) continue;
+    if (!(await portListening(port))) return port;
+  }
+  for (let port = 9000; port < 65535; port++) {
+    if (used.has(port)) continue;
+    if (!(await portListening(port))) return port;
+  }
   return 0;
+}
+async function validateProjectPort(port, manifest, selfId) {
+  const suggestion = await nextFreePort(manifest);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535)
+    return { error: 'Port must be between 1024 and 65535. Saran port bebas: ' + suggestion, suggestion };
+  if (port === PORT)
+    return { error: 'Port ' + port + ' dipakai panel AndroidVPS ini, saran ' + suggestion, suggestion };
+  if (RESERVED_PORTS.includes(port))
+    return { error: 'Port ' + port + ' dipakai ' + (RESERVED_PORT_NAMES[port] || 'service bawaan') + ' (reserved), saran ' + suggestion, suggestion };
+  const other = manifest.find(x => x.id !== selfId && x.port === port);
+  if (other)
+    return { error: 'Port ' + port + ' sudah dipakai project "' + other.name + '", saran ' + suggestion, suggestion };
+  if (await portListening(port))
+    return { error: 'Port ' + port + ' sedang dipakai proses lain di Debian, saran ' + suggestion, suggestion };
+  return null;
+}
+function normalizeProjectMode(runtime, mode) {
+  if (runtime === 'php') return mode === 'direct' ? 'direct' : 'site';
+  if (runtime === 'static') return 'site';
+  if (runtime === 'worker') return 'supervisor';
+  if (runtime === 'node') return mode === 'pm2' ? 'pm2' : 'direct';
+  return 'direct';
+}
+function sanitizeWebRoot(value, runtime) {
+  if (runtime !== 'php' && runtime !== 'static') return '.';
+  const clean = String(value || '').trim().replace(/^\/+|\/+$/g, '') || (runtime === 'php' ? 'public' : '.');
+  if (clean.split('/').includes('..')) return null;
+  return clean;
+}
+function uniqueSlug(name, manifest) {
+  const base = (slugify(name) || 'project').slice(0, 32);
+  let slug = base, n = 2;
+  const used = new Set(manifest.map(x => x.slug));
+  while (used.has(slug)) slug = base + '-' + (n++);
+  return slug;
+}
+function caddyText(p) {
+  const root = path.join(p.path, p.webRoot && p.webRoot !== '.' ? p.webRoot : '');
+  return ':' + p.port + ' {\n\troot * ' + root + '\n\tencode gzip\n' +
+    (p.runtime === 'php' ? '\tphp_fastcgi unix//run/php/php-fpm.sock\n' : '') + '\tfile_server\n}\n';
+}
+function generateProjectConfig(p) {
+  const notes = [];
+  try {
+    fs.mkdirSync(p.path, { recursive: true });
+    const envFile = path.join(p.path, '.env');
+    if (!fs.existsSync(envFile)) {
+      fs.writeFileSync(envFile, 'HOST=0.0.0.0\nPORT=' + (p.port || '') + '\nNODE_ENV=production\n');
+      notes.push('.env starter');
+    }
+    if (p.mode === 'site') {
+      fs.mkdirSync(path.join(PANEL_DIR, 'vhosts'), { recursive: true });
+      fs.writeFileSync(path.join(PANEL_DIR, 'vhosts', 'avps-' + p.slug + '.conf'), vhostText(p));
+      fs.writeFileSync(path.join(PANEL_DIR, 'vhosts', 'avps-' + p.slug + '.caddy'), caddyText(p));
+      notes.push('vhost nginx+caddy');
+      for (const [dir, file, body] of [['/etc/nginx/conf.d', 'avps-' + p.slug + '.conf', vhostText(p)],
+                                      ['/etc/caddy/conf.d', 'avps-' + p.slug + '.caddy', caddyText(p)]]) {
+        try { if (fs.existsSync(path.dirname(dir))) { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, file), body); } } catch (e) {}
+      }
+    }
+    if (p.mode === 'supervisor') {
+      const workerDir = '/root/.avps/workers', logDir = '/root/.avps/logs', confDir = '/etc/supervisor/conf.d';
+      for (const d of [workerDir, logDir, path.join(PANEL_DIR, 'supervisor')]) fs.mkdirSync(d, { recursive: true });
+      const script = '#!/bin/sh\ncd ' + shQ(p.path) + ' || exit 1\nexport HOST=0.0.0.0 PORT=' + (p.port || 0) +
+        ' NODE_ENV=production\nexec /bin/sh -c ' + shQ(String(p.command || '').replace(/\{port\}/g, String(p.port || 0)).replace(/\{host\}/g, '0.0.0.0')) + '\n';
+      const scriptFile = path.join(workerDir, p.slug + '.sh');
+      try { fs.writeFileSync(scriptFile, script); fs.chmodSync(scriptFile, 0o755); } catch (e) {}
+      const conf = '[program:avps-' + p.slug + ']\ncommand=/bin/sh ' + scriptFile + '\ndirectory=' + p.path +
+        '\nautostart=true\nautorestart=true\nstartsecs=3\nstopasgroup=true\nkillasgroup=true\n' +
+        'stdout_logfile=' + logDir + '/' + p.slug + '.log\nstderr_logfile=' + logDir + '/' + p.slug + '.err.log\n' +
+        'stdout_logfile_maxbytes=1MB\nstderr_logfile_maxbytes=1MB\n';
+      fs.writeFileSync(path.join(PANEL_DIR, 'supervisor', 'avps-' + p.slug + '.conf'), conf);
+      try { if (fs.existsSync('/etc/supervisor')) { fs.mkdirSync(confDir, { recursive: true }); fs.writeFileSync(path.join(confDir, 'avps-' + p.slug + '.conf'), conf); } } catch (e) {}
+      notes.push('supervisor program avps-' + p.slug);
+    }
+    if (p.mode === 'pm2') {
+      const parts = String(p.command || 'node server.js').trim().split(/\s+/);
+      const body = 'module.exports = {\n  apps: [{\n    name: ' + JSON.stringify(p.slug) +
+        ',\n    script: ' + JSON.stringify(parts[0] || 'node') + ',\n    args: ' + JSON.stringify(parts.slice(1).join(' ')) +
+        ",\n    interpreter: 'none',\n    cwd: " + JSON.stringify(p.path) +
+        ',\n    env: { HOST: \'0.0.0.0\', PORT: ' + JSON.stringify(String(p.port)) + ", NODE_ENV: 'production' },\n" +
+        '    autorestart: true,\n    max_restarts: 10,\n    restart_delay: 1000\n  }]\n};\n';
+      fs.writeFileSync(path.join(p.path, 'ecosystem.config.js'), body);
+      notes.push('ecosystem.config.js (PM2)');
+    }
+  } catch (e) { notes.push('config gagal sebagian: ' + e.message); }
+  return notes;
+}
+function detectClonedProject(dir) {
+  const out = { runtime: detectType(dir), command: '', webRoot: '.', note: '' };
+  try {
+    const pkgFile = path.join(dir, 'package.json');
+    if (fs.existsSync(pkgFile)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
+      out.runtime = 'node';
+      if (pkg.scripts && pkg.scripts.start) out.command = 'npm start';
+      else if (pkg.main) out.command = 'node ' + pkg.main;
+      else if (fs.existsSync(path.join(dir, 'server.js'))) out.command = 'node server.js';
+      else if (fs.existsSync(path.join(dir, 'index.js'))) out.command = 'node index.js';
+      if (pkg.engines && pkg.engines.node) out.note = 'engines.node ' + pkg.engines.node;
+    } else if (fs.existsSync(path.join(dir, 'composer.json'))) {
+      out.runtime = 'php';
+      out.webRoot = fs.existsSync(path.join(dir, 'public/index.php')) ? 'public' : '.';
+    } else if (fs.existsSync(path.join(dir, 'go.mod'))) {
+      out.runtime = 'go'; out.command = 'go run .';
+      const m = /^go\s+([\d.]+)/m.exec(fs.readFileSync(path.join(dir, 'go.mod'), 'utf8'));
+      if (m) out.note = 'go ' + m[1];
+    } else if (fs.existsSync(path.join(dir, 'requirements.txt')) || fs.existsSync(path.join(dir, 'app.py')) || fs.existsSync(path.join(dir, 'main.py'))) {
+      out.runtime = 'python';
+      out.command = fs.existsSync(path.join(dir, 'app.py')) ? 'python3 app.py' : 'python3 main.py';
+    } else if (fs.existsSync(path.join(dir, 'public/index.php'))) { out.runtime = 'php'; out.webRoot = 'public'; }
+    else if (fs.existsSync(path.join(dir, 'index.html'))) out.runtime = 'static';
+  } catch (e) { out.note = 'deteksi repo gagal: ' + e.message; }
+  return out;
 }
 async function startProject(p) {
   _cache.delete('probe:' + p.port);
+  generateProjectConfig(p);
   if (projRunning(p)) return { ok: true, note: 'sudah jalan' };
   fs.mkdirSync(path.join(PANEL_DIR, 'run'), { recursive: true });
   fs.mkdirSync(path.join(PANEL_DIR, 'logs'), { recursive: true });
   fs.mkdirSync(path.join(PANEL_DIR, 'vhosts'), { recursive: true });
   const webroot = path.join(p.path, p.webRoot && p.webRoot !== '.' ? p.webRoot : '');
-  let cmd = (p.command || defaultCommand(p.runtime, p.port))
+  let cmd = p.mode === 'pm2'
+    ? ((p.version ? '/root/.nvm/versions/node/v' + p.version.replace(/^v/, '') + '/bin/pm2-runtime' : 'pm2-runtime') + ' start ecosystem.config.js')
+    : (p.command || defaultCommand(p.runtime, p.port))
     .replace(/\{port\}/g, String(p.port)).replace(/\{host\}/g, '0.0.0.0').replace(/\{webroot\}/g, webroot);
   let note = '';
   if (p.runtime === 'static' || p.runtime === 'php') {
@@ -709,7 +841,7 @@ async function liveStatus() {
     tunnelUp: !!tunnelPid(), sync: syncState(), ts: Date.now() };
 }
 
-/* ===== v1.3.1: rombak samain APK, perbaikan root/perf/sync ===== */
+/* ===== v1.3.2: rombak samain APK, perbaikan root/perf/sync ===== */
 function execP(file, args, timeoutMs) {
   return new Promise(resolve => {
     execFile(file, args || [], { timeout: timeoutMs || 8000, maxBuffer: 4 * 1024 * 1024 },
@@ -1113,7 +1245,7 @@ button:hover{filter:brightness(1.07)}
 <label for="token">Token panel</label>
 <input id="token" type="password" name="token" placeholder="Token dari terminal HP" autocomplete="current-password" autofocus>
 <button type="submit">Masuk</button><div class="err">__ERR__</div>
-<div class="foot">Panel web v1.3.1<br>Token ada di terminal AndroidVPS:<br><code>cat ~/panel/.panel-token</code></div>
+<div class="foot">Panel web v1.3.2<br>Token ada di terminal AndroidVPS:<br><code>cat ~/panel/.panel-token</code></div>
 </form></body></html>`;
 
 const APP_HTML = `<!doctype html><html lang="id"><head><meta charset="utf-8">
@@ -1256,7 +1388,7 @@ select{background:var(--raised);border:1px solid var(--line);color:var(--text);b
 </style></head><body>
 <aside>
 <div class="brand"><div class="mark"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></div>
-<div><b>AndroidVPS</b><span>Panel web v1.3.1</span></div></div>
+<div><b>AndroidVPS</b><span>Panel web v1.3.2</span></div></div>
 <nav id="nav"><button data-v="dash" class="on" onclick="go('dash')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg>Home</button><button data-v="services" class="" onclick="go('services')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>Services</button><button data-v="projects" class="" onclick="go('projects')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects</button><button data-v="files" class="" onclick="go('files')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>File</button><button data-v="term" class="" onclick="go('term')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>Terminal</button><button data-v="tunnel" class="" onclick="go('tunnel')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19a4.5 4.5 0 0 0 .4-9A7 7 0 0 0 4.3 12 4 4 0 0 0 6 19z"/></svg>Tunnel</button><button data-v="settings" class="" onclick="go('settings')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z"/></svg>Settings</button></nav>
 <div class="sidefoot"><span class="dot" id="sideDot"></span><span id="sideStat">Menghubungkan…</span><br><span id="sideHost"></span></div>
 </aside>
@@ -1805,31 +1937,92 @@ vProjects=async function(){
     '</div></div>'}).join('')+'</div><pre id="projOut" class="hide" style="margin-top:14px"></pre>'+
     '<p class="muted" style="margin-top:16px">Manifest panel format field-nya sama dengan APK, tapi file APK ada di app storage (tidak terjangkau dari Debian) — project aplikasi muncul sebagai "terdeteksi" dan bisa diadopsi. Vhost ditulis ke ~/panel/vhosts, dan ke /etc/nginx/conf.d bila nginx ada.</p>';
 };
-function projForm(p){
-  p=p||{};
-  const rt=['static','php','node','python','go','worker'];
-  modal('<h3 style="margin:0 0 14px">'+(p.id?'Edit project':'Project baru')+'</h3>'+
-  '<label class="muted">Nama</label><input id="pjName" style="width:100%;margin:6px 0 12px" value="'+esc(p.name||'')+'" placeholder="toko-online">'+
-  (p.id?'':'<label class="muted">Runtime</label><select id="pjRt" style="width:100%;margin:6px 0 12px;padding:10px;border-radius:11px;background:var(--raised);color:var(--text);border:1px solid var(--line)">'+
-    rt.map(r=>'<option value="'+r+'">'+r+'</option>').join('')+'</select>')+
-  '<label class="muted">Port (kosong = otomatis dari 8081)</label><input id="pjPort" type="number" style="width:100%;margin:6px 0 12px" value="'+(p.port||'')+'" placeholder="'+(window._nextPort||8081)+'">'+
-  '<label class="muted">Web root (php/static)</label><input id="pjWeb" class="mono" style="width:100%;margin:6px 0 12px" value="'+esc(p.webRoot||'')+'" placeholder="public / .">'+
-  '<label class="muted">Start command (kosong = default runtime, {port} {host} {webroot} bisa dipakai)</label><input id="pjCmd" class="mono" style="width:100%;margin:6px 0 12px" value="'+esc(p.command||'')+'" placeholder="node server.js">'+
-  (p.id?'':'<label class="muted">Git URL (opsional, clone depth-1 ganti starter)</label><input id="pjGit" class="mono" style="width:100%;margin:6px 0 14px" placeholder="https://github.com/user/repo.git">')+
-  '<div class="row" style="margin-bottom:0"><button class="btn primary" id="pjSave">'+(p.id?'Simpan':'Buat project')+'</button>'+
-  '<button class="btn" onclick="closeModal()">Batal</button></div>');
-  $('pjSave').onclick=async ev=>{
-    spinBtn(ev.target,true);
-    const body={name:$('pjName').value,port:$('pjPort').value?parseInt($('pjPort').value,10):0,
-      webRoot:$('pjWeb').value,command:$('pjCmd').value};
-    let d;
-    if(p.id){body.id=p.id;d=await post('/api/projects/update',body)}
-    else{body.runtime=$('pjRt').value;body.gitUrl=$('pjGit').value;d=await post('/api/projects/create',body)}
-    spinBtn(ev.target,false);
-    if(d.error){toast(d.error,true);return}
-    closeModal(); toast(p.id?'Project diperbarui':'Project dibuat'+(d.note?' — '+d.note:'')); vProjects();
-  };
+function pjChips(items,sel,fn){
+  return '<div class="row" style="margin:6px 0 12px">'+items.map(function(it){
+    const v=typeof it==='string'?it:it[0],label=typeof it==='string'?it:it[1];
+    return '<button type="button" class="btn sm'+(sel===v?' primary':'')+'" onclick="'+fn+'(\\''+v+'\\')">'+esc(label)+'</button>'}).join('')+'</div>';
 }
+function pjModes(rt){return rt==='php'?[['site','Site'],['direct','Direct']]:rt==='static'?[['site','Site']]:
+  rt==='node'?[['direct','Direct'],['pm2','PM2']]:rt==='worker'?[['supervisor','Supervisor']]:[['direct','Direct']]}
+function pjDefaultMode(rt){return rt==='php'||rt==='static'?'site':rt==='worker'?'supervisor':'direct'}
+function pjDefaultCmd(rt,mode){return rt==='node'?'node server.js':rt==='python'?'python3 app.py':rt==='go'?'go run .':
+  rt==='php'&&mode==='direct'?'php -S 0.0.0.0:{port} -t {webroot}':''}
+async function projForm(p){
+  const isEdit=!!(p&&p.id);
+  const fd=window._pjFormData||await api('/api/projects/form-data').catch(function(){return{nextPort:8081,versions:{},pm2:false,sharedReady:false}});
+  window._pjFormData=fd;
+  window._pj={id:isEdit?p.id:null,name:isEdit?p.name:'',runtime:isEdit?p.runtime:'php',
+    storage:isEdit?(p.storage||'internal'):'internal',version:isEdit?(p.version||''):'',
+    mode:isEdit?(p.mode||pjDefaultMode(p.runtime)):pjDefaultMode('php'),
+    port:isEdit?(p.port||''):fd.nextPort,webRoot:isEdit?(p.webRoot||'.'):'public',
+    command:isEdit?(p.command||''):'',gitUrl:'',error:'',suggestion:0};
+  pjRender();
+}
+function pjSet(k,v){const st=window._pj;st[k]=v;st.error='';
+  if(k==='runtime'){st.mode=pjDefaultMode(v);st.webRoot=v==='php'?'public':'.';st.command='';
+    const vers=(window._pjFormData.versions||{})[v]||[];st.version=vers[vers.length-1]||''}
+  pjRender()}
+function pjUseSuggestion(){window._pj.port=window._pj.suggestion;window._pj.error='';pjRender()}
+function pjRender(){
+  const st=window._pj,fd=window._pjFormData,isEdit=!!st.id;
+  const rtLabels={php:'PHP',go:'Go',static:'Static',worker:'Worker',node:'Node.js',python:'Python'};
+  const vers=(fd.versions||{})[st.runtime]||[];
+  const needsVersion=st.runtime!=='static'&&st.runtime!=='worker';
+  const modes=pjModes(st.runtime);
+  let h='<h3 style="margin:0 0 14px">'+(isEdit?'Edit project':'New project')+'</h3>';
+  h+='<div class="lbl">NAME</div><input id="pjName" style="width:100%;margin:6px 0 12px" placeholder="my-laravel-app" value="'+esc(st.name)+'">';
+  h+='<div class="lbl">RUNTIME</div>';
+  if(isEdit)h+='<div style="margin:6px 0 4px"><b>'+esc(rtLabels[st.runtime]||st.runtime)+'</b> <span class="muted mono">'+esc((projCache.find(function(x){return x.id===st.id})||{}).path||'')+'</span></div>'+
+    '<p class="muted">Runtime and folder cannot change. Create a new project for a different runtime.</p>';
+  else h+=pjChips(Object.keys(rtLabels).map(function(k){return[k,rtLabels[k]]}),st.runtime,'pjSetRt');
+  h+='<div class="lbl">LOCATION</div>';
+  if(isEdit)h+='<div style="margin:6px 0 12px">'+esc(st.storage==='shared'?'Shared storage':'App storage')+'</div>';
+  else{h+=pjChips([['internal','App storage'],['shared','Shared storage']],st.storage,'pjSetStorage');
+    h+='<p class="muted">'+(st.storage==='shared'
+      ?'Files live in /mnt/projects/&lt;folder&gt;. Visible to file managers, ADB, and Git clients on the phone.'+
+       (fd.sharedReady?'':' <span class="errtxt">Allow all-files access so Debian can read and write the shared folder (di aplikasi).</span>')
+      :'Files live inside Debian at /root/projects/&lt;folder&gt;.')+'</p>'}
+  if(needsVersion){h+='<div class="lbl">VERSION</div>';
+    if(!vers.length)h+='<p class="errtxt">No '+esc(rtLabels[st.runtime])+' version installed. Add one in Services → Runtimes.</p>';
+    else h+=pjChips(vers,st.version,'pjSetVersion');
+    if(st.runtime==='php'&&st.mode==='site')h+='<p class="muted">Site mode uses the default PHP-FPM version; change it in Runtimes.</p>'}
+  if(modes.length>1){h+='<div class="lbl">PROCESS MODE</div>'+pjChips(modes,st.mode,'pjSetMode');
+    if(st.mode==='pm2'&&!fd.pm2)h+='<p class="errtxt">PM2 is installed with a Node version from Runtimes. Use Direct for now.</p>'}
+  if(st.mode!=='supervisor'){
+    h+='<div class="lbl">PORT</div><input id="pjPort" type="number" style="width:100%;margin:6px 0 6px" placeholder="8081" value="'+esc(st.port)+'">'+
+    '<p class="muted">Ports 1024–65535. 8080, 3000, 2222, 3306 and 5432 are reserved. Changing it restarts the project. Kosong = port bebas berikutnya otomatis.</p>'}
+  if(st.mode!=='supervisor'){
+    h+='<div class="lbl">WEB ROOT</div><input id="pjWeb" class="mono" style="width:100%;margin:6px 0 6px" placeholder="'+(st.runtime==='php'?'public':'.')+'" value="'+esc(st.webRoot)+'">'+
+    '<p class="muted">'+(st.runtime==='php'&&st.mode==='site'?'Use public for Laravel. The PHP socket is shared with the default PHP version.':'Use . for the project root, or a subfolder such as dist.')+'</p>'}
+  if(st.mode!=='site'){
+    h+='<div class="lbl">START COMMAND</div><input id="pjCmd" class="mono" style="width:100%;margin:6px 0 6px" placeholder="'+esc(pjDefaultCmd(st.runtime,st.mode))+'" value="'+esc(st.command)+'">'+
+    '<p class="muted">'+(st.runtime==='worker'?'Required. Runs under supervisor with restart, process-group stop and log files.'
+      :'Supports {port}, {host} and {webroot}. Examples: npm run dev, pnpm run dev, node server.js, php artisan serve --port={port}.')+'</p>'}
+  if(!isEdit)h+='<div class="lbl">GIT URL (OPTIONAL)</div><input id="pjGit" class="mono" style="width:100%;margin:6px 0 6px" placeholder="https://github.com/user/repo.git" value="'+esc(st.gitUrl)+'">'+
+    '<p class="muted">When set, the app clones into the selected project folder instead of writing a starter app. Runtime/command terdeteksi dari package.json/composer.json/go.mod/requirements.txt.</p>';
+  if(st.error)h+='<div class="card" style="border-color:var(--danger,#e5534b);margin:10px 0"><span class="errtxt">'+esc(st.error)+'</span>'+
+    (st.suggestion?'<div class="row" style="margin:8px 0 0"><button class="btn sm primary" onclick="pjUseSuggestion()">Pakai port '+st.suggestion+'</button></div>':'')+'</div>';
+  h+='<div class="row" style="margin-bottom:0"><button class="btn" onclick="closeModal()">Cancel</button>'+
+     '<button class="btn primary" id="pjSave">'+(isEdit?'Save':'Create')+'</button></div>';
+  modal(h);
+  const grab=function(){st.name=$('pjName').value;
+    if($('pjPort'))st.port=$('pjPort').value;if($('pjWeb'))st.webRoot=$('pjWeb').value;
+    if($('pjCmd'))st.command=$('pjCmd').value;if($('pjGit'))st.gitUrl=$('pjGit').value};
+  window._pjGrab=grab;
+  $('pjSave').onclick=async function(ev){grab();spinBtn(ev.target,true);
+    const body={name:st.name,runtime:st.runtime,version:st.version,mode:st.mode,storage:st.storage,
+      port:st.port?parseInt(st.port,10):0,webRoot:st.webRoot,command:st.command,gitUrl:st.gitUrl};
+    let d;
+    if(isEdit){body.id=st.id;d=await post('/api/projects/update',body)}
+    else d=await post('/api/projects/create',body);
+    spinBtn(ev.target,false);
+    if(d.error){st.error=d.error;st.suggestion=d.suggestion||0;pjRender();return}
+    closeModal();toast(isEdit?'Project diperbarui':'Project dibuat'+(d.note?' — '+d.note:''));vProjects()};
+}
+function pjSetRt(v){window._pjGrab&&window._pjGrab();pjSet('runtime',v)}
+function pjSetStorage(v){window._pjGrab&&window._pjGrab();pjSet('storage',v)}
+function pjSetVersion(v){window._pjGrab&&window._pjGrab();pjSet('version',v)}
+function pjSetMode(v){window._pjGrab&&window._pjGrab();pjSet('mode',v)}
 function projEdit(btn){projForm(projCache.find(p=>p.id===btn.dataset.id))}
 async function projAdopt(btn){
   const d=await post('/api/projects/adopt',{path:btn.dataset.p});
@@ -2320,7 +2513,7 @@ vSettings=async function(){
   $('rmOff').onclick=async()=>{const d=await post('/api/settings/rootmode',{on:false});toast(d.error||'Mode root mati',!!d.error);refresh()};
 };
 
-/* ===== v1.3.1 UI rombak samain APK (label Inggris, kartu Panel, pill, segmented) ===== */
+/* ===== v1.3.2 UI rombak samain APK (label Inggris, kartu Panel, pill, segmented) ===== */
 function pill(status){const c=status==='Running'?'':status==='Starting'?'warn':status==='Error'?'down':'warn';
  return '<span class="badge '+c+'"><span class="dot'+(status==='Running'?'':' down')+'" style="margin:0"></span>'+esc(status)+'</span>'}
 function secHead(t,act){return '<div class="sechead"><h3>'+t+'</h3><div class="spacer"></div>'+(act||'')+'</div>'}
@@ -2651,8 +2844,8 @@ vSettings=async function(){
  'Biarkan Termux jalan (jangan swipe-kill). Status HP di Home langsung terisi; umur data tampil di kartu Battery, basi &gt;60 detik ditandai.</div></div>'+
  secHead('REMOTE ACCESS')+'<div class="card"><b>SSH keys</b><div id="sshKeys" class="sub">Memuat…</div></div>'+
  secHead('WEB SERVER')+'<div class="card"><div class="sub">nginx · Installed with the stack. Listens on port 8080.<br>Caddy · install dari Services → Runtimes, switch web server dari aplikasi.</div></div>'+
- secHead('UPDATES')+'<div class="card"><div class="sub">Panel web v1.3.1 · update panel dari kartu Update di atas. Update APK dari aplikasi (GitHub release + installer sistem).</div></div>'+
- secHead('ABOUT')+'<div class="card"><div class="sub">AndroidVPS Panel web v1.3.1 — rombak menyamai APK. Debian runs under proot. Fitur Android murni (battery exemption, foreground service, wake/Wi-Fi lock, install Debian/APK) tetap di aplikasi.</div></div>';
+ secHead('UPDATES')+'<div class="card"><div class="sub">Panel web v1.3.2 · update panel dari kartu Update di atas. Update APK dari aplikasi (GitHub release + installer sistem).</div></div>'+
+ secHead('ABOUT')+'<div class="card"><div class="sub">AndroidVPS Panel web v1.3.2 — rombak menyamai APK. Debian runs under proot. Fitur Android murni (battery exemption, foreground service, wake/Wi-Fi lock, install Debian/APK) tetap di aplikasi.</div></div>';
  main.appendChild(extra);
  const btn=$('rootTestBtn');
  if(btn)btn.onclick=async function(){spinBtn(btn,true);let d;try{d=await post('/api/settings/root-test',{})}catch(e){d={verdict:'Tes gagal: '+e.message}}
@@ -3068,40 +3261,75 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/runtimes') { const swr = await runtimesSWR(); return json(res, 200, { items: swr.items, stale: swr.stale, note: swr.note || '' }); }
 
+    if (p === '/api/projects/form-data') {
+      const swr = await runtimesSWR();
+      const vers = { php: [], node: [], python: [], go: [] };
+      for (const it of swr.items || []) {
+        if (!it.installed) continue;
+        const m = /^(PHP|Node|Go)\s+(.+)$/.exec(it.name);
+        if (m) vers[m[1].toLowerCase()].push(m[2].replace(/^v/, ''));
+        else if (it.name === 'Python' && it.version) vers.python.push(it.version);
+        else if (it.name === 'Node' && it.version) vers.node.push(it.version.replace(/^v/, ''));
+        else if (it.name === 'PHP' && it.version) vers.php.push(it.version);
+        else if (it.name === 'Go' && it.version) vers.go.push(it.version);
+      }
+      return json(res, 200, { nextPort: await nextFreePort(loadManifest()), versions: vers,
+        pm2: fs.existsSync('/root/.nvm') || (swr.items || []).some(i => i.name === 'PM2' && i.installed),
+        sharedReady: fs.existsSync('/mnt/projects') });
+    }
     if (p === '/api/projects/list') return json(res, 200, { items: await projectList(true),
-      nextPort: nextFreePort(loadManifest()) });
+      nextPort: await nextFreePort(loadManifest()) });
     if (p === '/api/projects/create' && req.method === 'POST') {
       const d = await readJson(req);
       const name = String(d.name || '').trim();
-      const slug = slugify(d.slug || name);
-      const runtime = ['php', 'static', 'node', 'python', 'go', 'worker'].includes(d.runtime) ? d.runtime : 'static';
-      if (!name || !slug) return json(res, 400, { error: 'nama wajib' });
+      if (!name) return json(res, 400, { error: 'Give the project a name.' });
+      if (name.length > 48) return json(res, 400, { error: 'Keep the name under 48 characters.' });
+      let runtime = ['php', 'static', 'node', 'python', 'go', 'worker'].includes(d.runtime) ? d.runtime : 'php';
+      const mode = normalizeProjectMode(runtime, String(d.mode || ''));
+      const storage = d.storage === 'shared' ? 'shared' : 'internal';
       const manifest = loadManifest();
-      if (manifest.some(x => x.slug === slug)) return json(res, 400, { error: 'slug sudah dipakai: ' + slug });
-      let port = parseInt(d.port, 10) || nextFreePort(manifest);
-      if (runtime !== 'worker') {
-        if (port < 1024 || port > 65535 || RESERVED_PORTS.includes(port)) return json(res, 400, { error: 'port tidak valid / reserved' });
-        if (manifest.some(x => x.port === port)) return json(res, 400, { error: 'port sudah dipakai project lain' });
-      } else port = 0;
-      const dir = path.join(PROJECTS_ROOT, slug);
+      const slug = uniqueSlug(name, manifest);
+      const webRoot = sanitizeWebRoot(d.webRoot, runtime);
+      if (webRoot === null) return json(res, 400, { error: 'Web root must stay inside the project.' });
+      let port = mode === 'supervisor' ? 0 : (parseInt(d.port, 10) || await nextFreePort(manifest));
+      if (mode !== 'supervisor') {
+        const bad = await validateProjectPort(port, manifest, null);
+        if (bad) return json(res, 400, bad);
+      }
+      let command = String(d.command || '').trim() || defaultCommand(runtime, port);
+      if (mode !== 'site' && !command) return json(res, 400, { error: 'Add a start command for this project.' });
+      const root = storage === 'shared' ? '/mnt/projects' : PROJECTS_ROOT;
+      if (storage === 'shared' && !fs.existsSync('/mnt/projects'))
+        return json(res, 400, { error: 'Shared storage belum terpasang di Debian (/mnt/projects tidak ada). Izinkan all-files access di aplikasi, atau pilih App storage.' });
+      const dir = path.join(root, slug);
       const gitUrl = String(d.gitUrl || '').trim();
       let note = '';
       if (gitUrl) {
-        if (!/^(https?:\/\/|git@)/.test(gitUrl)) return json(res, 400, { error: 'git URL tidak valid' });
-        fs.mkdirSync(PROJECTS_ROOT, { recursive: true });
-        const r = await run('git clone --depth 1 ' + shQ(gitUrl) + ' ' + shQ(dir) + ' 2>&1',
-          { timeout: 120000, shell: '/bin/bash' });
-        if (r.err) return json(res, 500, { error: 'git clone gagal: ' + r.out.trim().slice(-400) });
-        note = 'git clone selesai';
+        if (!/^(https?:\/\/|git@|file:\/\/)/.test(gitUrl)) return json(res, 400, { error: 'Git URL tidak valid' });
+        fs.mkdirSync(root, { recursive: true });
+        const r = await run('git clone --depth 1 -- ' + shQ(gitUrl) + ' ' + shQ(dir) + ' 2>&1',
+          { timeout: 180000, shell: '/bin/bash' });
+        if (r.err) {
+          try { fs.mkdirSync(dir, { recursive: true }); } catch (e) {}
+          note = 'Clone failed. The folder is ready for manual files. (' + r.out.trim().slice(-200) + ')';
+        } else {
+          note = 'Clone finished.';
+          const det = detectClonedProject(dir);
+          if (!d.command && det.command) command = det.command;
+          if (det.runtime !== runtime) note += ' Runtime terdeteksi dari repo: ' + det.runtime + ' (form: ' + runtime + '), command disesuaikan.';
+          if (det.note) note += ' ' + det.note + '.';
+          var detected = det;
+        }
       } else starterFiles(dir, runtime, name);
-      const proj = { id: crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(8).toString('hex'),
+      const proj = { id: crypto.randomBytes(4).toString('hex'),
         name, slug, runtime, version: String(d.version || ''), path: dir,
-        webRoot: String(d.webRoot || (runtime === 'php' ? 'public' : '.')),
-        command: String(d.command || ''), port,
-        mode: runtime === 'worker' ? 'supervisor' : ((runtime === 'static' || runtime === 'php') ? 'site' : 'direct'),
-        enabled: false, gitUrl, createdAt: Date.now(), storage: 'internal' };
+        webRoot: (typeof detected !== 'undefined' && detected && runtime === 'php') ? detected.webRoot : webRoot,
+        command: mode === 'site' ? (String(d.command || '').trim()) : command, port,
+        mode, enabled: false, gitUrl, createdAt: Date.now(), storage };
+      const cfg = generateProjectConfig(proj);
       manifest.push(proj); saveManifest(manifest);
-      return json(res, 200, { ok: true, project: proj, note });
+      return json(res, 200, { ok: true, project: proj,
+        note: [note, 'config: ' + cfg.join(', '), 'port ' + (port || '—') + ', Start dari kartu project'].filter(Boolean).join(' · ') });
     }
     if (p === '/api/projects/update' && req.method === 'POST') {
       const d = await readJson(req);
@@ -3111,15 +3339,21 @@ const server = http.createServer(async (req, res) => {
       const wasRunning = !!projRunning(proj);
       if (wasRunning) stopProject(proj);
       if (d.name) proj.name = String(d.name).trim().slice(0, 80);
-      if (d.port != null && proj.runtime !== 'worker') {
-        const port = parseInt(d.port, 10);
-        if (port < 1024 || port > 65535 || RESERVED_PORTS.includes(port)) return json(res, 400, { error: 'port tidak valid / reserved' });
-        if (manifest.some(x => x.id !== proj.id && x.port === port)) return json(res, 400, { error: 'port sudah dipakai' });
+      if (d.mode != null) proj.mode = normalizeProjectMode(proj.runtime, String(d.mode));
+      if (proj.mode === 'supervisor') proj.port = 0;
+      else if (d.port != null && proj.runtime !== 'worker') {
+        const port = parseInt(d.port, 10) || await nextFreePort(manifest);
+        if (port !== proj.port || !projRunning(proj)) {
+          const bad = await validateProjectPort(port, manifest, proj.id);
+          if (bad) return json(res, 400, bad);
+        }
         proj.port = port;
       }
       if (d.command != null) proj.command = String(d.command);
-      if (d.webRoot != null) proj.webRoot = String(d.webRoot) || '.';
+      if (d.webRoot != null) { const wr = sanitizeWebRoot(d.webRoot, proj.runtime);
+        if (wr === null) return json(res, 400, { error: 'Web root must stay inside the project.' }); proj.webRoot = wr; }
       if (d.version != null) proj.version = String(d.version);
+      generateProjectConfig(proj);
       saveManifest(manifest);
       let note = '';
       if (wasRunning) { const r = await startProject(proj); note = r.error || 'project dinyalakan ulang dengan setting baru'; }
@@ -3134,7 +3368,7 @@ const server = http.createServer(async (req, res) => {
       const runtime = detectType(dir);
       const proj = { id: crypto.randomBytes(8).toString('hex'), name: path.basename(dir), slug: slugify(path.basename(dir)),
         runtime, version: '', path: dir, webRoot: fs.existsSync(path.join(dir, 'public/index.php')) ? 'public' : '.',
-        command: '', port: runtime === 'worker' ? 0 : nextFreePort(manifest),
+        command: '', port: runtime === 'worker' ? 0 : await nextFreePort(manifest),
         mode: (runtime === 'static' || runtime === 'php') ? 'site' : 'direct',
         enabled: false, gitUrl: '', createdAt: Date.now(), storage: dir.startsWith('/mnt/projects') ? 'shared' : 'internal' };
       manifest.push(proj); saveManifest(manifest);
@@ -3501,7 +3735,7 @@ const server = http.createServer(async (req, res) => {
           { detached: true, stdio: 'ignore', env: Object.assign({}, process.env, { PANEL_DIR, PANEL_PORT: String(PORT) }) }); c.unref(); } catch (e) {} }, 700); }
       return json(res, 200, { ok: true, on: rootModeOn(), suDetected: !!androidSu(), keepaliveRestarted: !!kaPid });
     }
-    /* ----- v1.3.1 routes ----- */
+    /* ----- v1.3.2 routes ----- */
     if (p === '/api/server/action' && req.method === 'POST') {
       const d = await readJson(req); const out = [];
       const projs = loadManifest();

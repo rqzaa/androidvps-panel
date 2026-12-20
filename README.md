@@ -1,4 +1,4 @@
-# AndroidVPS Panel Web v1.3.1
+# AndroidVPS Panel Web v1.3.2
 
 Panel web di dalam Debian HP (aplikasi AndroidVPS), dirombak total
 menyamai APK: label, urutan layar, kartu, pill status, dan segmented
@@ -43,7 +43,20 @@ anti panel kosong versi lama.
   - *Schedules*: cron CRUD penuh (preset APK), pause/resume,
     Run now, log; job aplikasi read-only.
 - **Projects**: kartu seperti APK (runtime · mode · port, path,
-  command, health `Healthy · HTTP …`, disk), **New/Edit/Remove**,
+  command, health `Healthy · HTTP …`, disk), **New/Edit/Remove**.
+  Dialog **New project** persis APK: NAME, RUNTIME chips
+  (PHP/Go/Static/Worker/Node.js/Python), LOCATION App/Shared
+  storage, VERSION chip runtime terpasang (peringatan merah bila
+  belum terpasang), PROCESS MODE (Site/Direct/PM2/Supervisor),
+  PORT default 8081 naik bila terpakai + teks reserved APK,
+  WEB ROOT, START COMMAND default per runtime, GIT URL
+  (OPTIONAL) clone depth-1 + deteksi runtime/command dari
+  package.json/composer.json/go.mod/requirements.txt. Port
+  terpakai/reserved ditolak dengan nama pemakainya + saran port
+  bebas + tombol pakai saran. Config per project digenerate
+  saat Create: manifest, `.env` starter, vhost nginx+Caddy
+  (Site), supervisor program (Worker), ecosystem.config.js
+  (PM2). Project baru tidak auto-start, seperti APK.
   Start/Stop/Restart, **Detail** tab Overview/Logs (realtime)/
   **Env editor (.env)**/**Domain-route**/Settings, **Git pull/
   status**, Terminal/Files shortcut, manifest export/import.
@@ -67,7 +80,7 @@ anti panel kosong versi lama.
 
 Panel jalan di Debian proot; `/system` Android **tidak ter-bind**
 ke proot, jadi panel tidak bisa membaca `dumpsys` langsung walau
-HP root. `uid=0` di Debian itu root proot palsu — panel v1.3.1
+HP root. `uid=0` di Debian itu root proot palsu — panel v1.3.2
 tidak lagi menghitungnya sebagai root Android; **Tes akses root**
 di Settings menampilkan diagnosis manusiawi (mount yang terlihat,
 su Android vs su Debian, dumpsys ada/tidak).
@@ -118,7 +131,7 @@ Android murni tetap di aplikasi.
 
 ## Paritas per layar APK vs panel
 
-| Layar APK | Panel v1.3.1 | Masih di aplikasi |
+| Layar APK | Panel v1.3.2 | Masih di aplikasi |
 |---|---|---|
 | Home | Ada: System, Start/Stop, Services, Tunnel, Activity + Status HP | Install Debian/stack |
 | Services · Processes | Ada: start/stop/restart, log, config editor | Supervisor backoff APK |
