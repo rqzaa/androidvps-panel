@@ -1,4 +1,4 @@
-# AndroidVPS Panel Web v1.3.0
+# AndroidVPS Panel Web v1.3.1
 
 Panel web di dalam Debian HP (aplikasi AndroidVPS), dirombak total
 menyamai APK: label, urutan layar, kartu, pill status, dan segmented
@@ -61,19 +61,41 @@ anti panel kosong versi lama.
   BACKUPS / REMOTE ACCESS / WEB SERVER / UPDATES / ABOUT` +
   panel: ganti token, backup/restore, log/diagnostik, update,
   SSH keys (list/tambah/hapus), keepalive, **mode root** +
-  **Tes akses root**.
+  **Tes akses root** + panduan **battery-helper**.
 
-## Baterai/sinyal root
+## Baterai/sinyal: battery-helper (Magisk + Termux)
 
-HP root + custom ROM: aktifkan **Mode root** di Settings, lalu
-**Tes akses root** — panel mencari `su` di semua lokasi umum
-(Magisk/KernelSU/APatch/system), tes grant `uid=0`, membaca
-`dumpsys battery` + telephony (dBm/operator/tipe jaringan) +
-Wi-Fi (SSID/RSSI), cache 30 detik, prompt Magisk Allow sekali.
-Catatan jujur: di proot, `/system` Android sering tidak ter-bind
-ke Debian — kalau tes bilang su tidak ditemukan, baterai/sinyal
-memang tidak bisa dibaca dari panel walau HP root; fallback
-sysfs tetap dicoba dan panel menampilkan apa adanya.
+Panel jalan di Debian proot; `/system` Android **tidak ter-bind**
+ke proot, jadi panel tidak bisa membaca `dumpsys` langsung walau
+HP root. `uid=0` di Debian itu root proot palsu — panel v1.3.1
+tidak lagi menghitungnya sebagai root Android; **Tes akses root**
+di Settings menampilkan diagnosis manusiawi (mount yang terlihat,
+su Android vs su Debian, dumpsys ada/tidak).
+
+Jalur yang jalan: `battery-helper.sh` di sisi Android sebagai
+root, menulis baterai/sinyal/Wi-Fi tiap 15 detik (atomik) ke
+`/sdcard/AndroidVPS/battery.json`; panel mendeteksi file itu dari
+beberapa kandidat path bind sdcard dan menampilkannya realtime
+di Status HP (umur data tampil, basi >60 detik ditandai).
+
+```bash
+# di Termux (install dari F-Droid)
+pkg install -y git
+git clone https://github.com/rqzaa/androidvps-panel.git
+cd ~/androidvps-panel && su -c "sh $PWD/battery-helper.sh"
+```
+
+Prompt **Magisk** muncul: tap **Allow** + centang ingat pilihan.
+Kalau prompt tidak muncul, buka aplikasi **Magisk → Superuser**,
+beri izin root ke **Termux**, lalu ulangi perintah terakhir.
+Biarkan Termux jalan (jangan swipe-kill); layar boleh mati.
+Helper aman: hanya membaca `dumpsys battery/telephony/wifi` +
+menulis satu file JSON, tanpa token/jaringan/setting apa pun.
+Sekali jalan saja: `battery-helper.sh --once`.
+
+Kalau suatu saat `su` Android + `dumpsys` memang terjangkau dari
+Debian, panel tetap membacanya langsung (Mode root + Tes akses
+root membuktikan lewat `level:` dumpsys, bukan uid=0 saja).
 
 ## Anti-stop saat layar lock
 
@@ -96,7 +118,7 @@ Android murni tetap di aplikasi.
 
 ## Paritas per layar APK vs panel
 
-| Layar APK | Panel v1.3.0 | Masih di aplikasi |
+| Layar APK | Panel v1.3.1 | Masih di aplikasi |
 |---|---|---|
 | Home | Ada: System, Start/Stop, Services, Tunnel, Activity + Status HP | Install Debian/stack |
 | Services · Processes | Ada: start/stop/restart, log, config editor | Supervisor backoff APK |

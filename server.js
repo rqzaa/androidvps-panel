@@ -8,7 +8,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const net = require('net');
-const PANEL_VERSION = '1.3.0';
+const PANEL_VERSION = '1.3.1';
 const { exec, execFile } = require('child_process');
 
 const PORT = parseInt(process.env.PANEL_PORT || '8091', 10);
@@ -364,39 +364,92 @@ async function databasesInfo() {
 async function runtimesInfo() {
   const items = [];
   const add = (name, version, where) => items.push({ name, version: version || '', path: where || '', installed: !!version });
-  const ver = async (cmd, re) => { const r = await run(cmd + ' 2>&1 | head -2', { timeout: 6000, shell: '/bin/bash' });
+  const ver = async (cmd, re) => { const r = await run(cmd + ' 2>&1 | head -2', { timeout: 2000, shell: '/bin/bash' });
     const m = re.exec(r.out); return m ? m[1] : ''; };
-  // PHP multi versi
   let phpVers = [];
   try { phpVers = fs.readdirSync('/etc/php').filter(d => /^\d+\.\d+$/.test(d)).sort(); } catch (e) {}
-  if (!phpVers.length && fs.existsSync('/usr/bin/php')) phpVers = [await ver('php -v', /PHP ([\d.]+)/) || '?'];
-  for (const v of phpVers) add('PHP ' + v, v, '/usr/sbin/php-fpm' + v);
-  if (!phpVers.length) add('PHP', '', '');
-  add('Composer', await ver('composer --version', /Composer version ([\d.]+)/), '/usr/local/bin/composer');
-  // Node nvm + standalone
   let nodeVers = [];
   try { nodeVers = fs.readdirSync('/root/.nvm/versions/node').sort(); } catch (e) {}
-  for (const v of nodeVers) add('Node ' + v.replace(/^v/, ''), v, '/root/.nvm/versions/node/' + v);
-  if (!nodeVers.length) add('Node', await ver('node -v', /(v[\d.]+)/), '/usr/local/bin/node');
-  add('PM2', await ver('pm2 -v', /([\d.]+)/), '');
   let goVers = [];
   try { goVers = fs.readdirSync('/root/.gvm/versions').sort(); } catch (e) {}
-  for (const v of goVers) add('Go ' + v.replace(/^go/, ''), v, '/root/.gvm/versions/' + v);
-  if (!goVers.length) add('Go', await ver('go version', /go([\d.]+)/), '');
-  add('Python', await ver('python3 --version', /Python ([\d.]+)/), '/usr/bin/python3');
-  add('uv', await ver('uv --version', /uv ([\d.]+)/), '/root/.local/bin/uv');
-  add('nginx', await ver('nginx -v', /nginx\/([\d.]+)/), '/usr/sbin/nginx');
-  add('Caddy', await ver('caddy version', /v?([\d.]+)/), '/usr/local/bin/caddy');
-  add('MariaDB', await ver('mariadbd --version', /Ver ([\d.]+)/), '/usr/sbin/mariadbd');
   let pgVers = [];
   try { pgVers = fs.readdirSync('/usr/lib/postgresql').sort(); } catch (e) {}
+  const probes = {};
+  const jobs = [];
+  const probe = (key, cmd, re) => jobs.push(ver(cmd, re).then(v => { probes[key] = v; }).catch(() => { probes[key] = ''; }));
+  if (!phpVers.length && fs.existsSync('/usr/bin/php')) probe('php', 'php -v', /PHP ([\d.]+)/);
+  probe('composer', 'composer --version', /Composer version ([\d.]+)/);
+  if (!nodeVers.length) probe('node', 'node -v', /(v[\d.]+)/);
+  probe('pm2', 'pm2 -v', /([\d.]+)/);
+  if (!goVers.length) probe('go', 'go version', /go([\d.]+)/);
+  probe('python', 'python3 --version', /Python ([\d.]+)/);
+  probe('uv', 'uv --version', /uv ([\d.]+)/);
+  probe('nginx', 'nginx -v', /nginx\/([\d.]+)/);
+  probe('caddy', 'caddy version', /v?([\d.]+)/);
+  probe('mariadb', 'mariadbd --version', /Ver ([\d.]+)/);
+  if (fs.existsSync('/usr/sbin/sshd')) probe('sshd', '/usr/sbin/sshd -V', /OpenSSH[_ ]([\d.]+)/);
+  probe('supervisor', 'supervisord --version', /([\d.]+)/);
+  probe('sqlite', 'sqlite3 --version', /([\d.]+)/);
+  probe('git', 'git --version', /git version ([\d.]+)/);
+  await Promise.all(jobs);
+  if (!phpVers.length && probes.php) phpVers = [probes.php];
+  for (const v of phpVers) add('PHP ' + v, v, '/usr/sbin/php-fpm' + v);
+  if (!phpVers.length) add('PHP', '', '');
+  add('Composer', probes.composer, '/usr/local/bin/composer');
+  for (const v of nodeVers) add('Node ' + v.replace(/^v/, ''), v, '/root/.nvm/versions/node/' + v);
+  if (!nodeVers.length) add('Node', probes.node, '/usr/local/bin/node');
+  add('PM2', probes.pm2, '');
+  for (const v of goVers) add('Go ' + v.replace(/^go/, ''), v, '/root/.gvm/versions/' + v);
+  if (!goVers.length) add('Go', probes.go, '');
+  add('Python', probes.python, '/usr/bin/python3');
+  add('uv', probes.uv, '/root/.local/bin/uv');
+  add('nginx', probes.nginx, '/usr/sbin/nginx');
+  add('Caddy', probes.caddy, '/usr/local/bin/caddy');
+  add('MariaDB', probes.mariadb, '/usr/sbin/mariadbd');
   add('PostgreSQL', pgVers.join(', '), '/usr/lib/postgresql');
-  add('OpenSSH', fs.existsSync('/usr/sbin/sshd') ? (await ver('/usr/sbin/sshd -V', /OpenSSH[_ ]([\d.]+)/) || 'terpasang') : '', '/usr/sbin/sshd');
-  add('Supervisor', await ver('supervisord --version', /([\d.]+)/), '/usr/bin/supervisord');
+  add('OpenSSH', fs.existsSync('/usr/sbin/sshd') ? (probes.sshd || 'terpasang') : '', '/usr/sbin/sshd');
+  add('Supervisor', probes.supervisor, '/usr/bin/supervisord');
   add('cron', fs.existsSync('/usr/sbin/cron') ? 'terpasang' : '', '/usr/sbin/cron');
-  add('SQLite', await ver('sqlite3 --version', /([\d.]+)/), '');
-  add('Git', await ver('git --version', /git version ([\d.]+)/), '');
+  add('SQLite', probes.sqlite, '');
+  add('Git', probes.git, '');
   return items;
+}
+/* Katalog runtimes: cache persisten + stale-while-revalidate, tidak pernah blokir UI */
+const RUNTIMES_CACHE_FILE = () => path.join(PANEL_DIR, '.runtimes-cache.json');
+let runtimesRefreshing = null;
+function runtimesCacheLoad() {
+  const hit = cachePeek('runtimes');
+  if (hit) return hit;
+  try {
+    const d = JSON.parse(fs.readFileSync(RUNTIMES_CACHE_FILE(), 'utf8'));
+    if (d && Array.isArray(d.items)) {
+      _cache.set('runtimes', { at: d.at || 0, data: d.items });
+      return d.items;
+    }
+  } catch (e) {}
+  return null;
+}
+function runtimesRefresh() {
+  if (runtimesRefreshing) return runtimesRefreshing;
+  runtimesRefreshing = runtimesInfo().then(items => {
+    _cache.set('runtimes', { at: Date.now(), data: items });
+    try { fs.writeFileSync(RUNTIMES_CACHE_FILE(), JSON.stringify({ at: Date.now(), items })); } catch (e) {}
+    return items;
+  }).catch(() => cachePeek('runtimes') || []).finally(() => { runtimesRefreshing = null; });
+  return runtimesRefreshing;
+}
+async function runtimesSWR() {
+  const hit = runtimesCacheLoad();
+  const entry = _cache.get('runtimes');
+  const age = entry ? Date.now() - entry.at : Infinity;
+  if (hit && age < 600000) return { items: hit, stale: false, cacheAgeSec: Math.round(age / 1000) };
+  if (hit) { runtimesRefresh(); return { items: hit, stale: true, cacheAgeSec: Math.round(age / 1000) }; }
+  const items = await Promise.race([
+    runtimesRefresh(),
+    new Promise(r => setTimeout(() => r(null), 4500)),
+  ]);
+  return { items: items || [], stale: !items, cacheAgeSec: null,
+    note: items ? '' : 'Deteksi runtime masih jalan di background (HP sibuk), buka lagi tab ini sebentar lagi.' };
 }
 
 /* ----- Tunnel routes lokal ----- */
@@ -591,10 +644,14 @@ async function phoneStatus() {
       s.on('error', () => resolve(null));
     });
   }
+  const helper = readBatteryHelper();
   const root = rootModeOn() ? await suPhone().catch(() => null) : null;
-  const data = { battery: (root && root.battery) || battery, cpuTempC, ifaces, wireless,
-    throughput, pingMs: pingCache.ms, rootDetected: !!androidSu(),
-    signal: root ? root.signal : null, wifi: root ? root.wifi : null, rootMode: rootModeOn(), suDetail: suGrant.detail };
+  const data = { battery: (helper && helper.battery) || (root && root.battery) || battery, cpuTempC, ifaces, wireless,
+    throughput, pingMs: pingCache.ms, rootDetected: !!findAndroidSu().length,
+    signal: (helper && helper.signal) || (root ? root.signal : null),
+    wifi: (helper && helper.wifi) || (root ? root.wifi : null),
+    helper: helper ? { path: helper.path, ageSec: helper.ageSec, stale: helper.stale } : null,
+    rootMode: rootModeOn(), suDetail: suGrant.detail };
   phoneCache = { at: Date.now(), data };
   return data;
 }
@@ -652,7 +709,7 @@ async function liveStatus() {
     tunnelUp: !!tunnelPid(), sync: syncState(), ts: Date.now() };
 }
 
-/* ===== v1.3.0: rombak samain APK, perbaikan root/perf/sync ===== */
+/* ===== v1.3.1: rombak samain APK, perbaikan root/perf/sync ===== */
 function execP(file, args, timeoutMs) {
   return new Promise(resolve => {
     execFile(file, args || [], { timeout: timeoutMs || 8000, maxBuffer: 4 * 1024 * 1024 },
@@ -697,14 +754,73 @@ function panelLogSinceStart(lines) {
 }
 const SU_CANDIDATES = ['/system/bin/su', '/system/xbin/su', '/system_ext/bin/su', '/product/bin/su',
   '/sbin/su', '/debug_ramdisk/su', '/data/adb/magisk/su', '/data/adb/ksu/bin/su', '/data/adb/ap/bin/su'];
-function findSuAll() {
+function findAndroidSu() {
   const found = [];
   for (const c of SU_CANDIDATES) { try { fs.accessSync(c, fs.constants.X_OK); found.push(c); } catch (e) {} }
+  return found;
+}
+function findDebianSu() {
+  const found = [];
   for (const dir of (process.env.PATH || '').split(':')) {
     if (!dir) continue; const c = path.join(dir, 'su');
-    try { fs.accessSync(c, fs.constants.X_OK); if (!found.includes(c)) found.push(c); } catch (e) {}
+    try { fs.accessSync(c, fs.constants.X_OK); if (!found.includes(c) && !SU_CANDIDATES.includes(c)) found.push(c); } catch (e) {}
   }
   return found;
+}
+function findSuAll() { return findAndroidSu(); }
+function dumpsysPaths() {
+  return ['/system/bin/dumpsys', '/apex/com.android.shell/bin/dumpsys', '/system_ext/bin/dumpsys']
+    .filter(c => { try { fs.accessSync(c, fs.constants.X_OK); return true; } catch (e) { return false; } });
+}
+function mountVisible() {
+  const out = {};
+  for (const p of ['/system', '/apex', '/sdcard', '/storage/emulated/0', '/storage', '/data']) {
+    try { out[p] = fs.statSync(p).isDirectory(); } catch (e) { out[p] = false; }
+  }
+  return out;
+}
+/* battery-helper.sh (dijalankan user sebagai root di Termux/Android) menulis JSON ke folder bersama */
+function batteryHelperCandidates() {
+  const list = [];
+  if (process.env.PANEL_BATTERY_FILE) list.push(process.env.PANEL_BATTERY_FILE);
+  list.push(path.join(PANEL_DIR, 'battery.json'),
+    '/sdcard/AndroidVPS/battery.json', '/storage/emulated/0/AndroidVPS/battery.json',
+    '/mnt/sdcard/AndroidVPS/battery.json', '/storage/self/primary/AndroidVPS/battery.json',
+    '/mnt/runtime/default/emulated/0/AndroidVPS/battery.json', '/data/media/0/AndroidVPS/battery.json',
+    path.join(os.homedir(), 'storage/shared/AndroidVPS/battery.json'), '/sdcard/battery.json',
+    '/storage/emulated/0/battery.json',
+    path.join(os.homedir(), 'battery.json'), '/root/battery.json');
+  return [...new Set(list)];
+}
+function readBatteryHelper() {
+  let best = null;
+  for (const f of batteryHelperCandidates()) {
+    try {
+      const st = fs.statSync(f);
+      const d = JSON.parse(fs.readFileSync(f, 'utf8'));
+      if (!d || typeof d !== 'object') continue;
+      const ts = typeof d.ts === 'number' ? d.ts * (d.ts < 1e12 ? 1000 : 1) : st.mtimeMs;
+      if (!best || ts > best.ts) best = { path: f, ts, data: d };
+    } catch (e) {}
+  }
+  if (!best) return null;
+  const ageSec = Math.max(0, Math.round((Date.now() - best.ts) / 1000));
+  const d = best.data;
+  const num = v => (typeof v === 'number' && isFinite(v)) ? v : null;
+  const battery = d.battery && num(d.battery.percent) != null ? {
+    name: 'battery-helper', percent: Math.round(d.battery.percent),
+    status: String(d.battery.status || ''), plugged: num(d.battery.plugged) || 0,
+    tempC: num(d.battery.tempC), voltageV: num(d.battery.voltageV),
+    health: String(d.battery.health || ''), technology: String(d.battery.technology || ''),
+    currentMa: num(d.battery.currentMa), viaHelper: true } : null;
+  const signal = d.signal && (num(d.signal.dbm) != null || d.signal.operator) ? {
+    dbm: num(d.signal.dbm), asu: num(d.signal.asu),
+    operator: d.signal.operator ? String(d.signal.operator) : null,
+    type: d.signal.type ? String(d.signal.type) : null } : null;
+  const wifi = d.wifi && (d.wifi.ssid || num(d.wifi.rssi) != null) ? {
+    ssid: d.wifi.ssid ? String(d.wifi.ssid) : null, rssi: num(d.wifi.rssi),
+    linkSpeedMbps: num(d.wifi.linkSpeedMbps) } : null;
+  return { path: best.path, ageSec, stale: ageSec > 60, battery, signal, wifi };
 }
 function parseSuPhone(batt, tel, wifi) {
   const grab = (txt, re) => { const m = re.exec(txt || ''); return m ? m[1] : null; };
@@ -740,33 +856,56 @@ function parseSuPhone(batt, tel, wifi) {
 }
 let suGrant = { at: 0, ok: null, su: null, detail: '' };
 async function suPhoneFresh() {
-  const candidates = findSuAll();
-  if (!candidates.length) { suGrant = { at: Date.now(), ok: false, su: null, detail: 'su tidak ditemukan dari Debian (path Android mungkin tidak ter-bind ke proot)' }; return null; }
+  const candidates = findAndroidSu();
+  if (!candidates.length) { suGrant = { at: Date.now(), ok: false, su: null, detail: 'su Android tidak terjangkau dari Debian (/system tidak ter-bind ke proot). uid=0 di Debian itu root proot palsu, bukan root Android. Pakai battery-helper.sh dari Termux.' }; return null; }
   for (const su of candidates) {
-    const id = await execP(su, ['-c', 'id'], 6000);
-    if (id.err || !/uid=0/.test(id.out)) continue;
     const cmd = 'dumpsys battery; echo __AVPS_TEL__; dumpsys telephony.registry 2>/dev/null | grep -iE "signal|operator|rsrp|asu" | head -60; echo __AVPS_WIFI__; cmd wifi status 2>/dev/null | head -20; dumpsys wifi 2>/dev/null | grep -iE "SSID|RSSI|Link speed" | head -10';
     const r = await execP(su, ['-c', cmd], 10000);
+    if (/dumpsys:.*not found|command not found/.test(r.out) || !/level:\s*\d+/.test(r.out)) continue;
     const parts = r.out.split(/__AVPS_TEL__|__AVPS_WIFI__/);
-    suGrant = { at: Date.now(), ok: true, su, detail: 'uid=0 via ' + su };
+    suGrant = { at: Date.now(), ok: true, su, detail: 'root Android via ' + su + ' (dumpsys terbukti jalan)' };
     return parseSuPhone(parts[0] || '', parts[1] || '', parts[2] || '');
   }
-  suGrant = { at: Date.now(), ok: false, su: candidates[0], detail: 'su ada tapi grant ditolak/timeout — Allow di Magisk/KernelSU lalu tes lagi' };
+  suGrant = { at: Date.now(), ok: false, su: candidates[0], detail: 'su Android ada tapi dumpsys tidak jalan / grant ditolak — Allow di Magisk/KernelSU lalu tes lagi, atau pakai battery-helper.sh' };
   return null;
 }
 async function rootTest() {
-  const candidates = findSuAll();
+  const androidSuList = findAndroidSu();
+  const debianSuList = findDebianSu();
+  const mounts = mountVisible();
+  const dumpsys = dumpsysPaths();
+  const helper = readBatteryHelper();
   const tries = [];
-  for (const su of candidates.slice(0, 6)) {
+  for (const su of androidSuList.slice(0, 4)) {
     const r = await execP(su, ['-c', 'id; dumpsys battery | grep -E "level|status|temperature|voltage"'], 8000);
-    tries.push({ su, ok: !r.err && /uid=0/.test(r.out),
+    const dumpsysOk = /level:\s*\d+/.test(r.out) && !/not found/.test(r.out);
+    tries.push({ su, kind: 'android', ok: dumpsysOk,
       output: redactSecrets(r.out.trim().slice(0, 600)) || (r.err ? String(r.err.message || r.err) : '(kosong)') });
-    if (tries[tries.length - 1].ok) break;
+    if (dumpsysOk) break;
   }
-  const phone = tries.some(t => t.ok) ? await suPhoneFresh().catch(() => null) : null;
-  return { candidates, tries, phone, rootMode: rootModeOn(),
-    note: candidates.length ? '' : 'Tidak ada su terjangkau dari Debian. Di proot, /system Android sering tidak ter-bind — baterai/sinyal root tidak bisa dibaca dari panel walau HP root. Cek di aplikasi/termux: which su.' };
+  const phone = tries.some(t => t.ok) ? await suPhoneFresh().catch(() => null)
+    : (helper ? { battery: helper.battery, signal: helper.signal, wifi: helper.wifi } : null);
+  const lines = [];
+  if (tries.some(t => t.ok)) lines.push('✅ Root Android terjangkau dari panel: dumpsys jalan, baterai/sinyal dibaca langsung.');
+  else if (helper && !helper.stale) lines.push('✅ Baterai/sinyal jalan lewat battery-helper (' + helper.path + ', umur ' + helper.ageSec + ' detik).');
+  else if (helper && helper.stale) lines.push('⚠️ File battery-helper ada tapi basi (' + helper.ageSec + ' detik, ' + helper.path + ') — helper di Termux berhenti, jalankan lagi.');
+  else lines.push('❌ Root Android TIDAK terjangkau dari Debian. ' +
+    (debianSuList.length ? 'su yang ketemu (' + debianSuList.join(', ') + ') itu su Debian di dalam proot — uid=0 di sana root palsu, bukan root Android, dan dumpsys Android tidak ada. ' : '') +
+    'Penyebabnya /system Android tidak ter-bind ke proot AndroidVPS, jadi panel tidak bisa menyentuh Android langsung walau HP root.');
+  lines.push('Mount terlihat dari Debian: ' + Object.entries(mounts).map(([k, v]) => k + (v ? ' ✓' : ' ✗')).join(' · '));
+  lines.push('su Android: ' + (androidSuList.length ? androidSuList.join(', ') : 'tidak ada') +
+    ' · dumpsys: ' + (dumpsys.length ? dumpsys.join(', ') : 'tidak ada') +
+    ' · su Debian (proot): ' + (debianSuList.length ? debianSuList.join(', ') : 'tidak ada'));
+  if (!tries.some(t => t.ok) && !(helper && !helper.stale)) {
+    lines.push('Jalur yang jalan: jalankan battery-helper.sh sekali di Termux sebagai root (panduan di bawah kartu ini). Helper menulis baterai/sinyal tiap 15 detik ke /sdcard/AndroidVPS/battery.json, panel membacanya realtime.');
+  }
+  return { verdict: lines.join('\n'), candidates: androidSuList, debianSu: debianSuList,
+    dumpsys, mounts, tries, phone, rootMode: rootModeOn(),
+    helper: helper ? { path: helper.path, ageSec: helper.ageSec, stale: helper.stale } : null,
+    helperCandidates: batteryHelperCandidates(),
+    note: lines[0] };
 }
+
 function readEnvFile(dir) {
   const out = {};
   try { for (const line of fs.readFileSync(path.join(dir, '.env'), 'utf8').split('\n')) {
@@ -974,7 +1113,7 @@ button:hover{filter:brightness(1.07)}
 <label for="token">Token panel</label>
 <input id="token" type="password" name="token" placeholder="Token dari terminal HP" autocomplete="current-password" autofocus>
 <button type="submit">Masuk</button><div class="err">__ERR__</div>
-<div class="foot">Panel web v1.3.0<br>Token ada di terminal AndroidVPS:<br><code>cat ~/panel/.panel-token</code></div>
+<div class="foot">Panel web v1.3.1<br>Token ada di terminal AndroidVPS:<br><code>cat ~/panel/.panel-token</code></div>
 </form></body></html>`;
 
 const APP_HTML = `<!doctype html><html lang="id"><head><meta charset="utf-8">
@@ -1117,7 +1256,7 @@ select{background:var(--raised);border:1px solid var(--line);color:var(--text);b
 </style></head><body>
 <aside>
 <div class="brand"><div class="mark"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></div>
-<div><b>AndroidVPS</b><span>Panel web v1.3.0</span></div></div>
+<div><b>AndroidVPS</b><span>Panel web v1.3.1</span></div></div>
 <nav id="nav"><button data-v="dash" class="on" onclick="go('dash')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg>Home</button><button data-v="services" class="" onclick="go('services')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>Services</button><button data-v="projects" class="" onclick="go('projects')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects</button><button data-v="files" class="" onclick="go('files')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>File</button><button data-v="term" class="" onclick="go('term')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>Terminal</button><button data-v="tunnel" class="" onclick="go('tunnel')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19a4.5 4.5 0 0 0 .4-9A7 7 0 0 0 4.3 12 4 4 0 0 0 6 19z"/></svg>Tunnel</button><button data-v="settings" class="" onclick="go('settings')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z"/></svg>Settings</button></nav>
 <div class="sidefoot"><span class="dot" id="sideDot"></span><span id="sideStat">Menghubungkan…</span><br><span id="sideHost"></span></div>
 </aside>
@@ -1143,7 +1282,7 @@ function bar(p){return '<div class="bar"><i class="'+(p>=90?'hot':'')+'" style="
 function head(t,sub){return '<div class="pagehead"><div><h2>'+t+'</h2><p>'+sub+'</p></div><div class="spacer"></div><span class="badge"><span class="dot" style="margin:0"></span>Panel online</span></div>'}
 function renderNav(){document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b.dataset.v===view))}
 function go(v){view=v;try{history.replaceState(null,'','#'+v)}catch(e){}renderNav();try{$('main').innerHTML='<div class="card empty">Memuat…</div>'}catch(e){}const fn={dash:vDash,services:vServices,projects:vProjects,files:vFiles,term:vTerm,tunnel:vTunnel,settings:vSettings}[v]||vDash;Promise.resolve().then(fn).catch(err=>{console.error(err);$('main').innerHTML=head('Ada error','Halaman ini gagal dimuat, menu lain tetap bisa dibuka')+'<div class="card"><div class="lbl">Error</div><div class="sub mono">'+esc(err&&err.message||err)+'</div>'+'<div class="row"><button class="btn primary" onclick="go(\\''+v+'\\')">Coba lagi</button>'+'<button class="btn" onclick="location.reload()">Refresh panel</button></div></div>'})}
-async function api(p,opt){opt=opt||{};const ctl=('AbortController' in window)?new AbortController():null;const to=ctl?setTimeout(()=>ctl.abort(),8000):null;try{const r=await fetch(p,Object.assign({},opt,ctl?{signal:ctl.signal}:{}));if(r.status===401){location.href='/login';throw new Error('Sesi habis, login lagi')}return await r.json()}catch(e){if(e&&e.name==='AbortError')throw new Error('Server tidak menjawab 8 detik ('+p+')');throw e}finally{if(to)clearTimeout(to)}}
+async function api(p,opt){opt=opt||{};const tmo=opt.timeout||8000;delete opt.timeout;const ctl=('AbortController' in window)?new AbortController():null;const to=ctl?setTimeout(()=>ctl.abort(),tmo):null;try{const r=await fetch(p,Object.assign({},opt,ctl?{signal:ctl.signal}:{}));if(r.status===401){location.href='/login';throw new Error('Sesi habis, login lagi')}return await r.json()}catch(e){if(e&&e.name==='AbortError')throw new Error('Server tidak menjawab '+Math.round(tmo/1000)+' detik ('+p+')');throw e}finally{if(to)clearTimeout(to)}}
 
 
 const ANSI_FG={30:'#4b5563',31:'#f87171',32:'#77C98B',33:'#E3A455',34:'#60a5fa',35:'#c084fc',36:'#22d3ee',37:'#F2F4F7',90:'#9ca3af',91:'#fca5a5',92:'#86efac',93:'#fcd34d',94:'#93c5fd',95:'#d8b4fe',96:'#67e8f9',97:'#ffffff'};
@@ -2181,7 +2320,7 @@ vSettings=async function(){
   $('rmOff').onclick=async()=>{const d=await post('/api/settings/rootmode',{on:false});toast(d.error||'Mode root mati',!!d.error);refresh()};
 };
 
-/* ===== v1.3.0 UI rombak samain APK (label Inggris, kartu Panel, pill, segmented) ===== */
+/* ===== v1.3.1 UI rombak samain APK (label Inggris, kartu Panel, pill, segmented) ===== */
 function pill(status){const c=status==='Running'?'':status==='Starting'?'warn':status==='Error'?'down':'warn';
  return '<span class="badge '+c+'"><span class="dot'+(status==='Running'?'':' down')+'" style="margin:0"></span>'+esc(status)+'</span>'}
 function secHead(t,act){return '<div class="sechead"><h3>'+t+'</h3><div class="spacer"></div>'+(act||'')+'</div>'}
@@ -2191,8 +2330,8 @@ function phoneCards(d){
  const sig=d.signal,wifi=d.wifi;
  return '<div class="grid">'+
   card('Battery',b?battIcon(b.percent,charging)+' '+b.percent+'%':'—',
-   b?esc(b.status||'')+(b.tempC!=null?' · '+b.tempC+'°C':'')+(b.voltageV?' · '+b.voltageV+' V':'')+(b.viaRoot?' · via root':'')
-    :'tidak terbaca dari Debian — aktifkan Mode root + Tes akses root di Settings')+
+   b?esc(b.status||'')+(b.tempC!=null?' · '+b.tempC+'°C':'')+(b.voltageV?' · '+b.voltageV+' V':'')+(b.viaHelper?' · via battery-helper'+(d.helper?' ('+d.helper.ageSec+' dtk'+(d.helper.stale?', BASI — helper berhenti':'')+')':''):b.viaRoot?' · via root':'')
+    :'tidak terbaca dari Debian — jalankan battery-helper.sh di Termux (panduan Settings → ROOT / STATUS HP)')+
   card('Signal',sig&&sig.dbm!=null?sig.dbm+' dBm':(d.wireless?esc(d.wireless.levelDbm)+' dBm':'—'),
    sig?esc([sig.operator,sig.type,sig.asu!=null?'ASU '+sig.asu:''].filter(Boolean).join(' · ')||'via root')
     :(d.wireless?'Wi-Fi link quality '+esc(d.wireless.linkQuality):'tidak terbaca dari Debian'))+
@@ -2313,7 +2452,7 @@ async function svcConfig(file){
   toast(r.error||r.note,!!r.error);if(!r.error)closeModal()};
 }
 async function svcRuntimes13(){
- const d=await api('/api/runtimes/catalog');if(view!=='services'||svcTab13!=='runtimes')return;
+ let d;try{d=await api('/api/runtimes/catalog',{timeout:20000})}catch(e){if(view==='services'&&svcTab13==='runtimes'&&$('svcBody'))$('svcBody').innerHTML='<div class="card empty">Katalog runtime gagal dimuat: '+esc(e.message)+'<div class="row" style="justify-content:center"><button class="btn primary" onclick="svcRuntimes13()">Coba lagi</button></div></div>';return}if(view!=='services'||svcTab13!=='runtimes')return;
  const installed={};(d.items||[]).forEach(function(x){installed[x.name.toLowerCase()]=x});
  function isInst(cat,ver){
   return (d.items||[]).some(function(x){const n=x.name.toLowerCase();
@@ -2502,17 +2641,24 @@ vSettings=async function(){
  '<div class="card"><b>Battery optimization</b><div class="sub">Di aplikasi AndroidVPS → Settings → Battery optimization → Request exemption. Android tidak akan membekukan server saat layar mati. Panel web tidak bisa meminta izin ini.</div>'+
  '<div class="sub" style="margin-top:10px">Phantom process killer (Android 12+):</div><pre>adb shell device_config put activity_manager max_phantom_processes 2147483647</pre></div>'+
  secHead('ROOT / STATUS HP')+
- '<div class="card"><b>Tes akses root</b><div class="sub">Cek su Android terjangkau dari Debian untuk baterai/sinyal. Hasil mentah ringkas, tanpa rahasia — screenshot kalau gagal.</div>'+
- '<div class="row"><button class="btn primary" id="rootTestBtn">Tes akses root</button></div><pre id="rootTestOut" class="hide"></pre></div>'+
+ '<div class="card"><b>Tes akses root</b><div class="sub">Cek root Android terjangkau dari Debian untuk baterai/sinyal. Catatan: uid=0 di Debian itu root proot palsu — yang dihitung hanya su Android + dumpsys yang terbukti jalan.</div>'+
+ '<div class="row"><button class="btn primary" id="rootTestBtn">Tes akses root</button></div><div id="rootTestOut" class="hide"></div>'+
+ '<div class="lbl" style="margin-top:14px">Baterai/sinyal via battery-helper (jalur yang jalan di proot)</div>'+
+ '<div class="sub">Panel di dalam proot tidak bisa menyentuh Android langsung. Helper kecil ini jalan di sisi Android sebagai root, menulis baterai/sinyal tiap 15 detik ke <span class="mono">/sdcard/AndroidVPS/battery.json</span>, panel membacanya realtime.</div>'+
+ '<div class="sub" style="margin-top:8px">1. Install <b>Termux</b> (F-Droid), buka, lalu:<br><span class="mono">pkg install -y git</span><br>'+
+ '2. Ambil helper:<br><span class="mono">git clone https://github.com/rqzaa/androidvps-panel.git</span><br>'+
+ '3. Jalankan sebagai root:<br><span class="mono">cd ~/androidvps-panel &amp;&amp; su -c "sh $PWD/battery-helper.sh"</span><br>'+'Prompt <b>Magisk</b> muncul: tap <b>Allow</b> + centang ingat pilihan. Kalau prompt tidak muncul, buka aplikasi <b>Magisk → Superuser</b>, beri izin root ke <b>Termux</b>, lalu ulangi langkah 3.<br>'+
+ 'Biarkan Termux jalan (jangan swipe-kill). Status HP di Home langsung terisi; umur data tampil di kartu Battery, basi &gt;60 detik ditandai.</div></div>'+
  secHead('REMOTE ACCESS')+'<div class="card"><b>SSH keys</b><div id="sshKeys" class="sub">Memuat…</div></div>'+
  secHead('WEB SERVER')+'<div class="card"><div class="sub">nginx · Installed with the stack. Listens on port 8080.<br>Caddy · install dari Services → Runtimes, switch web server dari aplikasi.</div></div>'+
- secHead('UPDATES')+'<div class="card"><div class="sub">Panel web v1.3.0 · update panel dari kartu Update di atas. Update APK dari aplikasi (GitHub release + installer sistem).</div></div>'+
- secHead('ABOUT')+'<div class="card"><div class="sub">AndroidVPS Panel web v1.3.0 — rombak menyamai APK. Debian runs under proot. Fitur Android murni (battery exemption, foreground service, wake/Wi-Fi lock, install Debian/APK) tetap di aplikasi.</div></div>';
+ secHead('UPDATES')+'<div class="card"><div class="sub">Panel web v1.3.1 · update panel dari kartu Update di atas. Update APK dari aplikasi (GitHub release + installer sistem).</div></div>'+
+ secHead('ABOUT')+'<div class="card"><div class="sub">AndroidVPS Panel web v1.3.1 — rombak menyamai APK. Debian runs under proot. Fitur Android murni (battery exemption, foreground service, wake/Wi-Fi lock, install Debian/APK) tetap di aplikasi.</div></div>';
  main.appendChild(extra);
  const btn=$('rootTestBtn');
- if(btn)btn.onclick=async function(){spinBtn(btn,true);const d=await post('/api/settings/root-test',{});
+ if(btn)btn.onclick=async function(){spinBtn(btn,true);let d;try{d=await post('/api/settings/root-test',{})}catch(e){d={verdict:'Tes gagal: '+e.message}}
   spinBtn(btn,false);const out=$('rootTestOut');out.classList.remove('hide');
-  out.textContent=JSON.stringify(d,null,2).slice(0,4000)};
+  out.innerHTML='<pre style="white-space:pre-wrap">'+esc(d.verdict||d.note||'tidak ada hasil')+'</pre>'+
+   '<details><summary class="muted" style="cursor:pointer">Detail teknis (JSON)</summary><pre>'+esc(JSON.stringify(d,null,2).slice(0,4000))+'</pre></details>'};
  try{const d=await api('/api/settings/ssh/keys');const box=$('sshKeys');if(box)
   box.innerHTML=d.keys.length?d.keys.map(function(k,i){
    return '<div class="row"><span class="mono" style="flex:1">'+esc(k.type)+' '+esc(k.preview)+' '+esc(k.comment)+'</span>'+
@@ -2920,7 +3066,7 @@ const server = http.createServer(async (req, res) => {
       try { return json(res, 200, { content: await tailFile(path.join(PANEL_DIR, 'logs', 'jobs', id + '.log'), 80) }); }
       catch (e) { return json(res, 200, { content: '(belum ada log)' }); }
     }
-    if (p === '/api/runtimes') return json(res, 200, { items: await cached('runtimes', 600000, runtimesInfo) });
+    if (p === '/api/runtimes') { const swr = await runtimesSWR(); return json(res, 200, { items: swr.items, stale: swr.stale, note: swr.note || '' }); }
 
     if (p === '/api/projects/list') return json(res, 200, { items: await projectList(true),
       nextPort: nextFreePort(loadManifest()) });
@@ -3355,7 +3501,7 @@ const server = http.createServer(async (req, res) => {
           { detached: true, stdio: 'ignore', env: Object.assign({}, process.env, { PANEL_DIR, PANEL_PORT: String(PORT) }) }); c.unref(); } catch (e) {} }, 700); }
       return json(res, 200, { ok: true, on: rootModeOn(), suDetected: !!androidSu(), keepaliveRestarted: !!kaPid });
     }
-    /* ----- v1.3.0 routes ----- */
+    /* ----- v1.3.1 routes ----- */
     if (p === '/api/server/action' && req.method === 'POST') {
       const d = await readJson(req); const out = [];
       const projs = loadManifest();
@@ -3474,9 +3620,10 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { engine, name, sizeMB: s.out.trim(), tables: t.out.split('\n').filter(Boolean).map(l => { const a = l.split('|'); return { name: a[0], sizeKB: a[1] || '' }; }) });
     }
     if (p === '/api/runtimes/catalog') {
-      const items = await cached('runtimes', 600000, runtimesInfo);
+      const swr = await runtimesSWR();
+      const items = swr.items;
       const jobs = [...RUNTIME_JOBS.values()].map(j => ({ label: j.label, running: j.running, exitCode: j.exitCode ?? null }));
-      return json(res, 200, { items, jobs,
+      return json(res, 200, { items, jobs, stale: swr.stale, cacheAgeSec: swr.cacheAgeSec, note: swr.note || '',
         catalog: [
           { id: 'php', label: 'PHP', versions: ['8.1', '8.2', '8.3', '8.4', '8.5', '8.6'], desc: 'Install several PHP versions side by side from the Sury repository. The default one runs PHP-FPM.' },
           { id: 'node', label: 'Node.js', versions: ['18', '20', '22', '24'], desc: "Node versions come from nvm. The stack's Node 22 at /usr/local/bin/node keeps running the demo app." },
