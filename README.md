@@ -1,9 +1,10 @@
-# AndroidVPS Panel Web v1.4.3
+# AndroidVPS Panel Web v1.4.4
 
-v1.4.3: anti-lock layar mati beneran (helper root wake lock + whitelist
-+ phantom off, status terverifikasi di Settings) + Memory RAM/swap/zram
-(Bersihkan RAM aman, reset swap/zram via helper, auto-clean threshold).
-v1.4.2: fix Save token Tunnel.
+v1.4.4: fix anti-lock gagal di Termux root — su shell PATH kosong bikin
+settings/svc/device_config tidak ketemu; helper kini export PATH
+/system/bin, panggil binary absolut, fallback cmd settings/device_config/
+wifi, dan catat stderr asli ke log + panel Settings → Anti-lock.
+v1.4.3: anti-lock + Memory RAM/swap/zram. v1.4.2: fix Save token Tunnel.
 
 Panel web di dalam Debian HP (aplikasi AndroidVPS), dirombak total
 menyamai APK: label, urutan layar, kartu, pill status, segmented
@@ -99,10 +100,11 @@ beberapa kandidat path bind sdcard dan menampilkannya realtime
 di Status HP (umur data tampil, basi >60 detik ditandai).
 
 ```bash
-# di Termux (install dari F-Droid)
-pkg install -y git
-git clone https://github.com/rqzaa/androidvps-panel.git
-cd ~/androidvps-panel && su -c "sh $PWD/battery-helper.sh"
+# di Termux (install dari F-Droid, tanpa git)
+pkg install -y curl
+curl -LO https://raw.githubusercontent.com/rqzaa/androidvps-panel/main/battery-helper.sh
+su -c "sh $PWD/battery-helper.sh"
+# update helper: Ctrl+C, ulangi curl + su di atas
 ```
 
 Prompt **Magisk** muncul: tap **Allow** + centang ingat pilihan.
@@ -126,7 +128,7 @@ membunuh biasanya phantom process killer (Android 12+ membunuh
 anak proot), doze network restriction, atau vendor freezer —
 battery exemption saja tidak cukup.
 
-`battery-helper.sh` v1.4.3 (Termux root, satu code di atas)
+`battery-helper.sh` v1.4.4 (Termux root, satu code curl di atas; binary Android dipanggil absolut /system/bin/* karena PATH su sering kosong, stderr asli tampil di log + panel)
 menerapkan + memverifikasi, diterapkan ulang tiap menit:
 
 - kernel partial wake lock `/sys/power/wake_lock` (CPU tidak
@@ -220,7 +222,7 @@ tetap di aplikasi.
 
 ## Paritas per layar APK vs panel
 
-| Layar APK | Panel v1.4.3 | Masih di aplikasi |
+| Layar APK | Panel v1.4.4 | Masih di aplikasi |
 |---|---|---|
 | Home | Ada: System, Start/Stop, Services, Tunnel, Activity + Status HP | Install Debian/stack |
 | Services · Processes | Ada: start/stop/restart, log, config editor | Supervisor backoff APK |

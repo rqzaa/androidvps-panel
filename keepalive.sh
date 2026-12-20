@@ -1,5 +1,5 @@
 #!/bin/bash
-# Keepalive panel AndroidVPS v1.4.3: jaga proses di dalam Debian tetap
+# Keepalive panel AndroidVPS v1.4.4: jaga proses di dalam Debian tetap
 # jalan — panel, cloudflared, nginx, dan semua project enabled (termasuk
 # relay port 10001) dicek tiap 15 detik, yang mati di-restart by PID/port.
 # PENTING: script ini TIDAK bisa melawan Android yang membunuh aplikasi
@@ -54,22 +54,22 @@ if [ -f "$PANEL_DIR/.root-mode" ]; then
     # layar: stay_on_while_plugged_in TIDAK disentuh).
     for CMD in \
       "echo androidvps-antilock > /sys/power/wake_lock" \
-      "settings put global wifi_sleep_policy 2" \
-      "settings put global low_power 0" \
-      "device_config put activity_manager max_phantom_processes 2147483647" \
-      "settings put global settings_enable_monitor_phantom_procs false" \
-      "dumpsys deviceidle disable" \
-      "dumpsys deviceidle whitelist +com.karuhundeveloper.androidvps" \
-      "dumpsys deviceidle whitelist +com.termux" \
-      "cmd appops set com.karuhundeveloper.androidvps RUN_IN_BACKGROUND allow" \
-      "cmd appops set com.karuhundeveloper.androidvps RUN_ANY_IN_BACKGROUND allow" \
-      "cmd appops set com.termux RUN_IN_BACKGROUND allow" \
-      "cmd appops set com.termux RUN_ANY_IN_BACKGROUND allow" \
-      "am set-standby-bucket com.karuhundeveloper.androidvps active" \
-      "am set-standby-bucket com.termux active" \
-      "svc wifi enable"; do
+      "/system/bin/settings put global wifi_sleep_policy 2" \
+      "/system/bin/settings put global low_power 0" \
+      "/system/bin/device_config put activity_manager max_phantom_processes 2147483647" \
+      "/system/bin/settings put global settings_enable_monitor_phantom_procs false" \
+      "/system/bin/dumpsys deviceidle disable" \
+      "/system/bin/dumpsys deviceidle whitelist +com.karuhundeveloper.androidvps" \
+      "/system/bin/dumpsys deviceidle whitelist +com.termux" \
+      "/system/bin/cmd appops set com.karuhundeveloper.androidvps RUN_IN_BACKGROUND allow" \
+      "/system/bin/cmd appops set com.karuhundeveloper.androidvps RUN_ANY_IN_BACKGROUND allow" \
+      "/system/bin/cmd appops set com.termux RUN_IN_BACKGROUND allow" \
+      "/system/bin/cmd appops set com.termux RUN_ANY_IN_BACKGROUND allow" \
+      "/system/bin/am set-standby-bucket com.karuhundeveloper.androidvps active" \
+      "/system/bin/am set-standby-bucket com.termux active" \
+      "/system/bin/svc wifi enable"; do
       log "root-mode anti-lock: su -c $CMD"
-      "$SU" -c "$CMD" >> "$LOG" 2>&1 || log "root-mode gagal: $CMD (Allow di Magisk?)"
+      "$SU" -c "export PATH=/system/bin:/system/xbin:$PATH ANDROID_ROOT=/system ANDROID_DATA=/data; $CMD" >> "$LOG" 2>&1 || log "root-mode gagal: $CMD (Allow di Magisk?)"
     done
   else
     log "root-mode aktif tapi su Android tidak terdeteksi dari Debian, dilewati"
