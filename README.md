@@ -1,4 +1,6 @@
-# AndroidVPS Panel Web v1.4.1
+# AndroidVPS Panel Web v1.4.2
+
+v1.4.2: fix Save token Tunnel (id input tidak cocok handler), status token langsung update, Logs/Test route tidak error null.
 
 Panel web di dalam Debian HP (aplikasi AndroidVPS), dirombak total
 menyamai APK: label, urutan layar, kartu, pill status, segmented
@@ -160,7 +162,7 @@ tetap di aplikasi.
 
 ## Paritas per layar APK vs panel
 
-| Layar APK | Panel v1.4.1 | Masih di aplikasi |
+| Layar APK | Panel v1.4.2 | Masih di aplikasi |
 |---|---|---|
 | Home | Ada: System, Start/Stop, Services, Tunnel, Activity + Status HP | Install Debian/stack |
 | Services · Processes | Ada: start/stop/restart, log, config editor | Supervisor backoff APK |
