@@ -8,7 +8,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const net = require('net');
-const PANEL_VERSION = '1.2.2';
+const PANEL_VERSION = '1.3.0';
 const { exec, execFile } = require('child_process');
 
 const PORT = parseInt(process.env.PANEL_PORT || '8091', 10);
@@ -77,16 +77,20 @@ async function stats() {
       const m = /^(\w+):\s+(\d+)/.exec(line); if (m) mem[m[1]] = parseInt(m[2], 10) * 1024;
     }
   } catch (e) { /* proot bisa beda */ }
-  const df = await run("df -h / 2>/dev/null | tail -1");
-  const ps = await run("ps aux --sort=-%mem 2>/dev/null | head -11 || ps aux 2>/dev/null | head -11");
-  const ports = await run("ss -tln 2>/dev/null | head -20");
+  const heavy = await cached('stats-heavy', 30000, async () => {
+    const [df, ps, ports] = await Promise.all([
+      run("df -h / 2>/dev/null | tail -1"),
+      run("ps aux --sort=-%mem 2>/dev/null | head -11 || ps aux 2>/dev/null | head -11"),
+      run("ss -tln 2>/dev/null | head -20")]);
+    return { disk: df.out.trim(), procs: ps.out.trim(), ports: ports.out.trim() };
+  }).catch(() => ({ disk: '', procs: '', ports: '' }));
   const up = Math.floor((Date.now() - START) / 1000);
   return {
     hostname: os.hostname(), platform: os.platform() + ' ' + os.arch(),
-    load: os.loadavg().map(x => x.toFixed(2)).join(' / '), cpus: os.cpus().length,
+    load: os.loadavg().map(x => x.toFixed(2)).join(' / '), cpus: cpuCount(),
     memTotal: mem.MemTotal || os.totalmem(), memAvail: mem.MemAvailable || os.freemem(),
     swapTotal: mem.SwapTotal || 0, swapFree: mem.SwapFree || 0,
-    disk: df.out.trim(), procs: ps.out.trim(), ports: ports.out.trim(),
+    disk: heavy.disk, procs: heavy.procs, ports: heavy.ports,
     panelUptime: Math.floor(up / 3600) + 'j ' + Math.floor(up % 3600 / 60) + 'm ' + (up % 60) + 'd',
     panelRss: process.memoryUsage().rss, time: new Date().toString(), cwd: termCwd
   };
@@ -136,7 +140,9 @@ function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch (e) { 
 /* ----- Projects (manifest panel, format field sama APK) ----- */
 const projManifestFile = () => path.join(PANEL_DIR, 'projects.json');
 function loadManifest() { const m = readJsonFile(projManifestFile(), []); return Array.isArray(m) ? m : []; }
-function saveManifest(list) { writeJsonFile(projManifestFile(), list); }
+function saveManifest(list) { writeJsonFile(projManifestFile(), list);
+  try { fs.mkdirSync('/root/.avps', { recursive: true });
+    writeJsonFile('/root/.avps/panel-projects.json', list); } catch (e) {} }
 function projPidFile(slug) { return path.join(PANEL_DIR, 'run', slug + '.pid'); }
 function projLogFile(slug) { return path.join(PANEL_DIR, 'logs', slug + '.log'); }
 function projRunning(p) {
@@ -199,14 +205,14 @@ async function projectList(withDisk) {
         command: '', port: 0, mode: 'direct', enabled: false, gitUrl: '', storage: root === '/mnt/projects' ? 'shared' : 'internal', source: 'detected' });
     }
   }
-  const items = [];
-  for (const p of byPath.values()) {
+  const items = await Promise.all([...byPath.values()].map(async p => {
     const pid = projRunning(p);
-    const health = p.port ? await httpProbe(p.port, 900) : { code: 0, ms: null };
-    items.push(Object.assign({}, p, { running: !!pid, pid: pid || null,
-      health: p.port ? health : null, disk: withDisk ? await duBytes(p.path) : null,
-      exists: fs.existsSync(p.path) }));
-  }
+    const health = p.port ? await cached('probe:' + p.port, 10000, () => httpProbe(p.port, 900)) : { code: 0, ms: null };
+    const disk = withDisk ? await cached('du:' + p.slug, 300000, () => duBytes(p.path)).catch(() => null)
+      : cachePeek('du:' + p.slug);
+    return Object.assign({}, p, { running: !!pid, pid: pid || null,
+      health: p.port ? health : null, disk, exists: fs.existsSync(p.path) });
+  }));
   items.sort((a, b) => a.name.localeCompare(b.name));
   return items;
 }
@@ -216,6 +222,7 @@ function nextFreePort(manifest) {
   return 0;
 }
 async function startProject(p) {
+  _cache.delete('probe:' + p.port);
   if (projRunning(p)) return { ok: true, note: 'sudah jalan' };
   fs.mkdirSync(path.join(PANEL_DIR, 'run'), { recursive: true });
   fs.mkdirSync(path.join(PANEL_DIR, 'logs'), { recursive: true });
@@ -242,13 +249,14 @@ async function startProject(p) {
   if (!cmd) return { error: 'command kosong, isi command dulu di Edit' };
   const logFd = fs.openSync(projLogFile(p.slug), 'a');
   const child = spawn('/bin/sh', ['-c', cmd], { cwd: p.path, detached: true,
-    env: Object.assign({}, process.env, { PORT: String(p.port), HOST: '0.0.0.0', NODE_ENV: 'production' }),
+    env: Object.assign({}, process.env, readEnvFile(p.path), p.env || {}, { PORT: String(p.port), HOST: '0.0.0.0', NODE_ENV: 'production' }),
     stdio: ['ignore', logFd, logFd] });
   child.unref(); fs.closeSync(logFd);
   fs.writeFileSync(projPidFile(p.slug), String(child.pid));
   return { ok: true, pid: child.pid, note };
 }
 function stopProject(p) {
+  _cache.delete('probe:' + p.port);
   const pid = projRunning(p);
   if (pid) { try { process.kill(-pid, 'SIGTERM'); } catch (e) { try { process.kill(pid, 'SIGTERM'); } catch (e2) {} } }
   try { fs.unlinkSync(projPidFile(p.slug)); } catch (e) {}
@@ -436,6 +444,9 @@ function tunnelPid() {
     return pid && pidAlive(pid) ? pid : 0; } catch (e) { return 0; }
 }
 async function tunnelStatus() {
+  return cached('tunnel-status', 8000, tunnelStatusFresh);
+}
+async function tunnelStatusFresh() {
   const bin = findCloudflared();
   const pid = tunnelPid();
   const ps = await run('ps aux 2>/dev/null | grep [c]loudflared');
@@ -516,7 +527,7 @@ let phoneCache = { at: 0, data: null };
 let netPrev = null, pingCache = { at: 0, ms: null };
 function sysRead(file) { try { return fs.readFileSync(file, 'utf8').trim(); } catch (e) { return null; } }
 async function phoneStatus() {
-  if (Date.now() - phoneCache.at < 5000 && phoneCache.data) return phoneCache.data;
+  if (Date.now() - phoneCache.at < 10000 && phoneCache.data) return phoneCache.data;
   let battery = null;
   try {
     for (const name of fs.readdirSync('/sys/class/power_supply')) {
@@ -580,10 +591,10 @@ async function phoneStatus() {
       s.on('error', () => resolve(null));
     });
   }
-  const root = await suPhone().catch(() => null);
+  const root = rootModeOn() ? await suPhone().catch(() => null) : null;
   const data = { battery: (root && root.battery) || battery, cpuTempC, ifaces, wireless,
     throughput, pingMs: pingCache.ms, rootDetected: !!androidSu(),
-    signal: root ? root.signal : null, wifi: root ? root.wifi : null };
+    signal: root ? root.signal : null, wifi: root ? root.wifi : null, rootMode: rootModeOn(), suDetail: suGrant.detail };
   phoneCache = { at: Date.now(), data };
   return data;
 }
@@ -595,50 +606,32 @@ function keepalivePid() {
 
 /* ----- Root opsional (HP root+custom ROM): deteksi, jangan asumsi ----- */
 const APK_PACKAGE = 'com.karuhundeveloper.androidvps';
-function androidSu() {
-  for (const c of ['/system/bin/su', '/system/xbin/su', '/data/adb/magisk/su', '/sbin/su']) {
-    try { fs.accessSync(c, fs.constants.X_OK); return c; } catch (e) {}
-  }
-  return null;
-}
+function androidSu() { const all = findSuAll(); return all.length ? all[0] : null; }
 let suCache = { at: 0, data: null };
 async function suPhone() {
-  const su = androidSu();
-  if (!su) return null;
-  if (Date.now() - suCache.at < 10000) return suCache.data;
+  if (!rootModeOn()) return null;
+  if (Date.now() - suCache.at < 30000 && suCache.data) return suCache.data;
+  if (Date.now() - suCache.at < 30000 && suGrant.ok === false) return null;
   suCache.at = Date.now();
-  const run = cmd => execP(su, ['-c', cmd], 6000).then(r => r.out).catch(() => '');
-  const [batt, tel, wifi] = await Promise.all([
-    run('dumpsys battery'), run('dumpsys telephony.registry'), run('dumpsys wifi')]);
-  const grab = (txt, re) => { const m = re.exec(txt || ''); return m ? m[1] : null; };
-  const level = grab(batt, /level:\s*(\d+)/);
-  const statusCode = grab(batt, /status:\s*(\d+)/);
-  const temp = grab(batt, /temperature:\s*(\d+)/);
-  const volt = grab(batt, /voltage:\s*(\d+)/);
-  const dbm = grab(tel, /mSignalStrength=.*?(-?\d+)\s*dBm/) || grab(tel, /SignalStrength.*?(-?\d+)\s*dBm/);
-  const asu = grab(tel, /asu=(\d+)/i);
-  const ssid = grab(wifi, /SSID:\s*"?([^",\n]+)/);
-  const rssi = grab(wifi, /RSSI:\s*(-?\d+)/);
-  const statusMap = { 1: 'Unknown', 2: 'Charging', 3: 'Discharging', 4: 'Not charging', 5: 'Full' };
-  suCache.data = {
-    battery: level != null ? { name: 'android-root', percent: parseInt(level, 10),
-      status: statusMap[statusCode] || '', tempC: temp ? parseInt(temp, 10) / 10 : null,
-      voltageV: volt ? Math.round(parseInt(volt, 10) / 10) / 100 : null, currentMa: null, viaRoot: true } : null,
-    signal: (dbm || asu) ? { dbm: dbm ? parseInt(dbm, 10) : null, asu: asu ? parseInt(asu, 10) : null } : null,
-    wifi: (ssid || rssi) ? { ssid: ssid || null, rssi: rssi ? parseInt(rssi, 10) : null } : null,
-  };
+  suCache.data = await suPhoneFresh().catch(() => null);
   return suCache.data;
 }
 function rootModeOn() { return fs.existsSync(path.join(PANEL_DIR, '.root-mode')); }
 /* ----- Sync state APK di filesystem Debian bersama ----- */
 function syncState() {
-  const paths = [path.join(os.homedir(), '.avps'), '/root/.avps', '/etc/supervisor/conf.d',
-    PROJECTS_ROOT, '/mnt/projects', '/var/www'];
+  const roots = [path.join(os.homedir(), '.avps'), '/root/.avps', '/etc/supervisor/conf.d',
+    '/etc/cron.d', PROJECTS_ROOT, '/mnt/projects', '/var/www', '/etc/nginx/conf.d', '/etc/caddy/conf.d'];
   let latest = 0; const found = [];
-  for (const p of paths) {
-    try { const st = fs.statSync(p); found.push(p); if (st.mtimeMs > latest) latest = st.mtimeMs; } catch (e) {}
+  for (const p of roots) {
+    try {
+      const st = fs.statSync(p); found.push(p); if (st.mtimeMs > latest) latest = st.mtimeMs;
+      for (const f of fs.readdirSync(p).slice(0, 80)) {
+        try { const fst = fs.statSync(path.join(p, f)); if (fst.mtimeMs > latest) latest = fst.mtimeMs; } catch (e) {}
+      }
+    } catch (e) {}
   }
-  return { sharedPaths: found, mtime: latest || null };
+  return { sharedPaths: found, mtime: latest || null, supervisor: supervisorPrograms().map(x => x.name),
+    cronJobs: apkCronJobs().length, note: 'state APK di storage Android tidak terbaca dari Debian; sync lewat filesystem bersama ~/.avps, supervisor, cron, folder projects' };
 }
 /* ----- SSE realtime ----- */
 const sseClients = new Set();
@@ -648,18 +641,314 @@ function sseSend(res, event, data) {
 async function liveStats() {
   const total = os.totalmem(), free = os.freemem();
   let disk = null;
-  try { const r = await execP('df', ['-k', '/'], 3000);
-    const parts = r.out.trim().split('\n').pop().split(/\s+/);
-    disk = { total: parseInt(parts[1], 10) * 1024, used: parseInt(parts[2], 10) * 1024 }; } catch (e) {}
-  return { load: os.loadavg().map(x => Math.round(x * 100) / 100),
+  try { const st = fs.statfsSync('/'); disk = { total: st.blocks * st.bsize, used: (st.blocks - st.bfree) * st.bsize }; } catch (e) {}
+  return { load: os.loadavg().map(x => Math.round(x * 100) / 100), cpus: cpuCount(),
     ramUsed: total - free, ramTotal: total, disk, phone: await phoneStatus(), ts: Date.now() };
 }
 async function liveStatus() {
-  const projects = await listProjects().catch(() => []);
-  const tf = await tunnelFull().catch(() => ({}));
-  return { projectsRunning: projects.filter(x => x.running).length, projectsTotal: projects.length,
-    tunnelUp: !!(tf.managed && tf.managed.running) || !!(tf.external && tf.external.running),
-    sync: syncState(), ts: Date.now() };
+  const manifest = loadManifest();
+  const running = manifest.filter(x => projRunning(x)).length;
+  return { projectsRunning: running, projectsTotal: manifest.length,
+    tunnelUp: !!tunnelPid(), sync: syncState(), ts: Date.now() };
+}
+
+/* ===== v1.3.0: rombak samain APK, perbaikan root/perf/sync ===== */
+function execP(file, args, timeoutMs) {
+  return new Promise(resolve => {
+    execFile(file, args || [], { timeout: timeoutMs || 8000, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => resolve({ err, out: (stdout || '') + (stderr || '') }));
+  });
+}
+let _cpuCount = 0;
+function cpuCount() {
+  if (_cpuCount) return _cpuCount;
+  let n = 0;
+  try { n = os.cpus().length; } catch (e) {}
+  if (!n) { try { n = (fs.readFileSync('/proc/cpuinfo', 'utf8').match(/^processor\s*:/gm) || []).length; } catch (e) {} }
+  if (!n) { try { const s = fs.readFileSync('/sys/devices/system/cpu/online', 'utf8').trim();
+    for (const part of s.split(',')) { const m = /^(\d+)-(\d+)$/.exec(part.trim());
+      n += m ? (parseInt(m[2], 10) - parseInt(m[1], 10) + 1) : 1; } } catch (e) {} }
+  if (!n) { try { n = (fs.readFileSync('/proc/stat', 'utf8').match(/^cpu\d+\s/gm) || []).length; } catch (e) {} }
+  _cpuCount = n || 1;
+  return _cpuCount;
+}
+const _cache = new Map();
+async function cached(key, ttlMs, fn) {
+  const hit = _cache.get(key);
+  if (hit && Date.now() - hit.at < ttlMs) return hit.data;
+  if (hit && hit.pending) return hit.pending;
+  const pending = Promise.resolve().then(fn).then(data => {
+    _cache.set(key, { at: Date.now(), data }); return data;
+  }).catch(e => { _cache.delete(key); throw e; });
+  _cache.set(key, { at: hit ? hit.at : 0, data: hit ? hit.data : undefined, pending });
+  return pending;
+}
+function cachePeek(key) { const h = _cache.get(key); return h && h.data !== undefined ? h.data : null; }
+function panelLogSinceStart(lines) {
+  try {
+    const txt = fs.readFileSync(path.join(PANEL_DIR, 'panel.log'), 'utf8');
+    const marker = '=== panel v' + PANEL_VERSION + ' start';
+    const idx = txt.lastIndexOf(marker);
+    const slice = idx >= 0 ? txt.slice(idx) : '';
+    const all = slice.split('\n').filter(l => l && !/^Token login:/.test(l));
+    return { log: redactSecrets(all.slice(-(lines || 20)).join('\n')), sinceStart: idx >= 0,
+      startedAt: new Date(START).toISOString() };
+  } catch (e) { return { log: '', sinceStart: false, startedAt: new Date(START).toISOString() }; }
+}
+const SU_CANDIDATES = ['/system/bin/su', '/system/xbin/su', '/system_ext/bin/su', '/product/bin/su',
+  '/sbin/su', '/debug_ramdisk/su', '/data/adb/magisk/su', '/data/adb/ksu/bin/su', '/data/adb/ap/bin/su'];
+function findSuAll() {
+  const found = [];
+  for (const c of SU_CANDIDATES) { try { fs.accessSync(c, fs.constants.X_OK); found.push(c); } catch (e) {} }
+  for (const dir of (process.env.PATH || '').split(':')) {
+    if (!dir) continue; const c = path.join(dir, 'su');
+    try { fs.accessSync(c, fs.constants.X_OK); if (!found.includes(c)) found.push(c); } catch (e) {}
+  }
+  return found;
+}
+function parseSuPhone(batt, tel, wifi) {
+  const grab = (txt, re) => { const m = re.exec(txt || ''); return m ? m[1] : null; };
+  const level = grab(batt, /level:\s*(\d+)/);
+  const statusCode = grab(batt, /status:\s*(\d+)/);
+  const plugged = grab(batt, /plugged:\s*(\d+)/);
+  const temp = grab(batt, /temperature:\s*(-?\d+)/);
+  const volt = grab(batt, /voltage:\s*(\d+)/);
+  const health = grab(batt, /health:\s*(\d+)/);
+  const tech = grab(batt, /technology:\s*(\S+)/);
+  let dbm = grab(tel, /mSignalStrength=.*?(-?\d+)\s*dBm/) || grab(tel, /SignalStrength.*?(-?\d+)\s*dBm/)
+    || grab(tel, /rsrp[=:\s]+(-?\d+)/i) || grab(tel, /dbm[=:\s]+(-?\d+)/i);
+  if (dbm != null) { const v = parseInt(dbm, 10); if (v > -20 || v < -140) dbm = null; }
+  const asu = grab(tel, /asu[=:\s]+(\d+)/i);
+  const operator = grab(tel, /mOperatorAlphaLong=([^\s,]+)/) || grab(tel, /operator[=:\s]+([A-Za-z0-9 ._-]+)/i);
+  const netType = grab(tel, /\b(LTE|NR|5G|WCDMA|HSPA|EDGE|GPRS|CDMA|EVDO)\b/);
+  const ssid = grab(wifi, /SSID:\s*"?([^",\n]+)/) || grab(wifi, /Wifi is connected to "([^"]+)"/);
+  const rssi = grab(wifi, /RSSI:\s*(-?\d+)/) || grab(wifi, /rssi[=:\s]+(-?\d+)/i);
+  const linkSpeed = grab(wifi, /Link speed:\s*(\d+)/) || grab(wifi, /linkSpeed[=:\s]+(\d+)/i);
+  const statusMap = { 1: 'Unknown', 2: 'Charging', 3: 'Discharging', 4: 'Not charging', 5: 'Full' };
+  const healthMap = { 1: 'Unknown', 2: 'Good', 3: 'Overheat', 4: 'Dead', 5: 'Over voltage', 6: 'Failure', 7: 'Cold' };
+  return {
+    battery: level != null ? { name: 'android-root', percent: parseInt(level, 10),
+      status: statusMap[statusCode] || '', plugged: plugged ? parseInt(plugged, 10) : 0,
+      tempC: temp ? parseInt(temp, 10) / 10 : null,
+      voltageV: volt ? Math.round(parseInt(volt, 10) / 10) / 100 : null,
+      health: healthMap[health] || '', technology: tech || '', currentMa: null, viaRoot: true } : null,
+    signal: (dbm || asu || operator) ? { dbm: dbm ? parseInt(dbm, 10) : null,
+      asu: asu ? parseInt(asu, 10) : null, operator: operator ? operator.trim() : null, type: netType || null } : null,
+    wifi: (ssid || rssi) ? { ssid: ssid && !/unknown/i.test(ssid) ? ssid.trim() : null,
+      rssi: rssi ? parseInt(rssi, 10) : null, linkSpeedMbps: linkSpeed ? parseInt(linkSpeed, 10) : null } : null,
+  };
+}
+let suGrant = { at: 0, ok: null, su: null, detail: '' };
+async function suPhoneFresh() {
+  const candidates = findSuAll();
+  if (!candidates.length) { suGrant = { at: Date.now(), ok: false, su: null, detail: 'su tidak ditemukan dari Debian (path Android mungkin tidak ter-bind ke proot)' }; return null; }
+  for (const su of candidates) {
+    const id = await execP(su, ['-c', 'id'], 6000);
+    if (id.err || !/uid=0/.test(id.out)) continue;
+    const cmd = 'dumpsys battery; echo __AVPS_TEL__; dumpsys telephony.registry 2>/dev/null | grep -iE "signal|operator|rsrp|asu" | head -60; echo __AVPS_WIFI__; cmd wifi status 2>/dev/null | head -20; dumpsys wifi 2>/dev/null | grep -iE "SSID|RSSI|Link speed" | head -10';
+    const r = await execP(su, ['-c', cmd], 10000);
+    const parts = r.out.split(/__AVPS_TEL__|__AVPS_WIFI__/);
+    suGrant = { at: Date.now(), ok: true, su, detail: 'uid=0 via ' + su };
+    return parseSuPhone(parts[0] || '', parts[1] || '', parts[2] || '');
+  }
+  suGrant = { at: Date.now(), ok: false, su: candidates[0], detail: 'su ada tapi grant ditolak/timeout — Allow di Magisk/KernelSU lalu tes lagi' };
+  return null;
+}
+async function rootTest() {
+  const candidates = findSuAll();
+  const tries = [];
+  for (const su of candidates.slice(0, 6)) {
+    const r = await execP(su, ['-c', 'id; dumpsys battery | grep -E "level|status|temperature|voltage"'], 8000);
+    tries.push({ su, ok: !r.err && /uid=0/.test(r.out),
+      output: redactSecrets(r.out.trim().slice(0, 600)) || (r.err ? String(r.err.message || r.err) : '(kosong)') });
+    if (tries[tries.length - 1].ok) break;
+  }
+  const phone = tries.some(t => t.ok) ? await suPhoneFresh().catch(() => null) : null;
+  return { candidates, tries, phone, rootMode: rootModeOn(),
+    note: candidates.length ? '' : 'Tidak ada su terjangkau dari Debian. Di proot, /system Android sering tidak ter-bind — baterai/sinyal root tidak bisa dibaca dari panel walau HP root. Cek di aplikasi/termux: which su.' };
+}
+function readEnvFile(dir) {
+  const out = {};
+  try { for (const line of fs.readFileSync(path.join(dir, '.env'), 'utf8').split('\n')) {
+    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+    if (m) out[m[1]] = m[2].replace(/^["']|["']$/g, '');
+  } } catch (e) {}
+  return out;
+}
+function supervisorPrograms() {
+  const out = [];
+  for (const dir of ['/etc/supervisor/conf.d', '/root/.avps/workers']) {
+    try { for (const f of fs.readdirSync(dir)) {
+      if (!f.endsWith('.conf')) continue;
+      try { const txt = fs.readFileSync(path.join(dir, f), 'utf8');
+        const name = (/\[program:([^\]]+)\]/.exec(txt) || [])[1] || f.replace(/\.conf$/, '');
+        const cmd = (/^command\s*=\s*(.+)$/m.exec(txt) || [])[1] || '';
+        out.push({ name, command: cmd.trim(), file: path.join(dir, f) });
+      } catch (e) {}
+    } } catch (e) {}
+  }
+  return out;
+}
+async function tunnelFull() {
+  const managed = await tunnelStatus();
+  let log = '';
+  try { log = redactSecrets(await tailFile(tunnelLogFile(), 60)); } catch (e) {}
+  const connections = (log.match(/Registered tunnel connection[^\n]*/g) || []).length;
+  const lastError = (log.split('\n').filter(l => /error|failed|terminated/i.test(l)).pop() || '').slice(0, 300);
+  let localRoutes = [];
+  try { localRoutes = readJsonFile(tunnelRoutesFile(), []); } catch (e) {}
+  return { managed, running: managed.running, external: managed.external, connections,
+    lastError, routes: localRoutes, detectedRoutes: tunnelRoutes(), log };
+}
+async function listProjects() { return projectList(false); }
+/* Runtime install/uninstall (allowlist, perintah meniru APK) */
+const RUNTIME_JOBS = new Map();
+function runtimeScript(id, version, action) {
+  const v = String(version || '');
+  if (!/^[0-9.]*$/.test(v)) return null;
+  const head = '#!/bin/bash\nset -x\nexport DEBIAN_FRONTEND=noninteractive\nprintf "#!/bin/sh\\nexit 101\\n" > /usr/sbin/policy-rc.d; chmod +x /usr/sbin/policy-rc.d\n';
+  const aptPrep = 'apt-get update && apt-get install -y --no-install-recommends sudo curl wget ca-certificates gnupg xz-utils tar unzip zip git procps nano less\n';
+  const phpPkgs = 'php' + v + '-fpm php' + v + '-cli php' + v + '-sqlite3 php' + v + '-mysql php' + v + '-pgsql php' + v + '-curl php' + v + '-mbstring php' + v + '-xml php' + v + '-zip php' + v + '-gd php' + v + '-intl php' + v + '-bcmath';
+  const S = {
+    php: { install: aptPrep + 'if [ ! -f /etc/apt/sources.list.d/sury-php.list ]; then curl -fsSL https://packages.sury.org/php/apt.gpg -o /usr/share/keyrings/sury-php.gpg && echo "deb [signed-by=/usr/share/keyrings/sury-php.gpg] https://packages.sury.org/php/ bookworm main" > /etc/apt/sources.list.d/sury-php.list && apt-get update; fi\napt-get install -y --no-install-recommends ' + phpPkgs + '\nmkdir -p /run/php\nsed -i "s|^listen = .*|listen = /run/php/php' + v + '-fpm.sock|" /etc/php/' + v + '/fpm/pool.d/www.conf 2>/dev/null || true\nln -sf /run/php/php' + v + '-fpm.sock /run/php/php-fpm.sock\ncommand -v composer >/dev/null || (curl -fsSL https://getcomposer.org/installer -o /tmp/composer-setup.php && php /tmp/composer-setup.php --install-dir=/usr/local/bin --filename=composer || true)\n',
+      uninstall: 'apt-get purge -y ' + phpPkgs + ' && apt-get autoremove -y\nrm -f /run/php/php' + v + '-fpm.sock\n',
+      def: 'ln -sf /run/php/php' + v + '-fpm.sock /run/php/php-fpm.sock; ln -sf /usr/bin/php' + v + ' /usr/local/bin/php; php -v | head -1\n' },
+    node: { install: 'export NVM_DIR=/root/.nvm\n[ -s "$NVM_DIR/nvm.sh" ] || curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash\n. "$NVM_DIR/nvm.sh" && nvm install "' + v + '" && (command -v pm2 >/dev/null || (nvm alias default "' + v + '" && npm install -g pm2))\n',
+      uninstall: 'export NVM_DIR=/root/.nvm; . "$NVM_DIR/nvm.sh" && nvm uninstall "' + v + '"\n',
+      def: 'export NVM_DIR=/root/.nvm; . "$NVM_DIR/nvm.sh" && nvm alias default "' + v + '"\n' },
+    go: { install: 'mkdir -p /root/.gvm/versions/go' + v + '\ncurl -fL https://go.dev/dl/go' + v + '.linux-arm64.tar.gz -o /tmp/go.tgz && tar -xzf /tmp/go.tgz -C /root/.gvm/versions/go' + v + ' --strip-components=1 && ln -sfn /root/.gvm/versions/go' + v + ' /root/.gvm/current && /root/.gvm/versions/go' + v + '/bin/go version\n',
+      uninstall: 'rm -rf /root/.gvm/versions/go' + v + '\n',
+      def: 'ln -sfn /root/.gvm/versions/go' + v + ' /root/.gvm/current; ln -sf /root/.gvm/versions/go' + v + '/bin/go /usr/local/bin/go; ln -sf /root/.gvm/versions/go' + v + '/bin/gofmt /usr/local/bin/gofmt; go version\n' },
+    python: { install: '[ -x /root/.local/bin/uv ] || curl -LsSf https://astral.sh/uv/install.sh | sh\n/root/.local/bin/uv python install "' + v + '"\n',
+      uninstall: '/root/.local/bin/uv python uninstall "' + v + '"\n', def: '' },
+    caddy: { install: 'curl -fL https://github.com/caddyserver/caddy/releases/download/v2.10.0/caddy_2.10.0_linux_arm64.tar.gz -o /tmp/caddy.tgz && tar -xzf /tmp/caddy.tgz -C /tmp caddy && install -m755 /tmp/caddy /usr/local/bin/caddy && mkdir -p /etc/caddy/conf.d && [ -f /etc/caddy/Caddyfile ] || printf ":8080 {\\n root * /var/www/html\\n encode gzip\\n php_fastcgi unix//run/php/php-fpm.sock\\n file_server\\n import /etc/caddy/conf.d/*.caddy\\n}\\n" > /etc/caddy/Caddyfile; caddy version\n',
+      uninstall: 'rm -f /usr/local/bin/caddy\n', def: '' },
+    mariadb: { install: aptPrep + 'apt-get install -y --no-install-recommends mariadb-server\nmkdir -p /run/mysqld /root/.avps\nprintf "[mysqld]\\nbind-address=127.0.0.1\\ninnodb_use_native_aio=0\\nskip-name-resolve\\n" > /etc/mysql/mariadb.conf.d/99-androidvps.cnf\n[ -d /var/lib/mysql/mysql ] || mariadb-install-db --user=root --datadir=/var/lib/mysql --skip-test-db\necho "MariaDB terpasang. Admin .avps/mariadb.cnf dibuat aplikasi saat bootstrap; panel pakai root lokal bila cnf belum ada."\n',
+      uninstall: 'apt-get purge -y mariadb-server mariadb-server-core mariadb-client mariadb-client-core mariadb-common galera-4; echo "data /var/lib/mysql dipertahankan"\n', def: '' },
+    postgresql: { install: aptPrep + 'apt-get install -y --no-install-recommends postgresql\necho "PostgreSQL terpasang. Cluster/kredensial avps dibuat aplikasi; cek /root/.avps/postgres.cnf"\n',
+      uninstall: 'apt-get purge -y postgresql postgresql-common; echo "data dipertahankan"\n', def: '' },
+    openssh: { install: aptPrep + 'apt-get install -y --no-install-recommends openssh-server\nmkdir -p /run/sshd /root/.ssh; chmod 700 /root/.ssh; ssh-keygen -A\n',
+      uninstall: 'apt-get purge -y openssh-server && apt-get autoremove -y\n', def: '' },
+    supervisor: { install: aptPrep + 'apt-get install -y --no-install-recommends supervisor\nmkdir -p /etc/supervisor/conf.d /var/log/supervisor\n[ -f /etc/supervisor/supervisord.conf ] || printf "[unix_http_server]\\nfile=/run/supervisor.sock\\nchmod=0700\\n[supervisord]\\nlogfile=/var/log/supervisor/supervisord.log\\npidfile=/run/supervisord.pid\\n[rpcinterface:supervisor]\\nsupervisor.rpcinterface_factory=supervisor.rpcinterface:make_main_rpcinterface\\n[supervisorctl]\\nserverurl=unix:///run/supervisor.sock\\n[include]\\nfiles=/etc/supervisor/conf.d/*.conf\\n" > /etc/supervisor/supervisord.conf\n',
+      uninstall: 'apt-get purge -y supervisor && apt-get autoremove -y\n', def: '' },
+    cron: { install: 'apt-get update && apt-get install -y --no-install-recommends cron\n',
+      uninstall: 'apt-get purge -y cron\n', def: '' },
+  };
+  const entry = S[id]; if (!entry) return null;
+  const body = action === 'install' ? entry.install : action === 'uninstall' ? entry.uninstall : entry.def;
+  if (!body) return null;
+  return head + body + 'echo __AVPS_DONE__\n';
+}
+function startRuntimeJob(id, version, action) {
+  for (const j of RUNTIME_JOBS.values()) if (j.running) return { error: 'operasi runtime lain masih jalan: ' + j.label };
+  const script = runtimeScript(id, version, action);
+  if (!script) return { error: 'runtime/aksi tidak dikenal' };
+  fs.mkdirSync(path.join(PANEL_DIR, 'logs'), { recursive: true });
+  const logFile = path.join(PANEL_DIR, 'logs', 'runtime-' + id + '.log');
+  fs.writeFileSync(logFile, '=== ' + action + ' ' + id + ' ' + (version || '') + ' ' + new Date().toISOString() + ' ===\n');
+  const fd = fs.openSync(logFile, 'a');
+  const child = spawn('/bin/bash', ['-c', script], { detached: true, stdio: ['ignore', fd, fd],
+    env: Object.assign({}, process.env, { HOME: '/root', DEBIAN_FRONTEND: 'noninteractive' }) });
+  fs.closeSync(fd);
+  const job = { id, version, action, label: action + ' ' + id + ' ' + (version || ''), pid: child.pid,
+    running: true, logFile, startedAt: Date.now() };
+  RUNTIME_JOBS.set(id + ':' + action, job);
+  child.on('exit', code => { job.running = false; job.exitCode = code; _cache.delete('runtimes'); });
+  child.unref();
+  return { ok: true, job: { label: job.label, pid: job.pid } };
+}
+const SVC2 = [
+  { id: 'nginx', name: 'nginx', detail: 'Web server · port 8080', port: 8080, proc: /nginx/, bins: ['/usr/sbin/nginx'],
+    logFiles: ['/var/log/nginx/error.log', '/var/log/nginx/access.log'],
+    configFiles: ['/etc/nginx/nginx.conf', '/etc/nginx/conf.d/avps-default.conf'] },
+  { id: 'caddy', name: 'Caddy', detail: 'Web server · port 8080', port: 8080, proc: /caddy/, bins: ['/usr/local/bin/caddy'],
+    logFiles: [], configFiles: ['/etc/caddy/Caddyfile'] },
+  { id: 'php-fpm', name: 'PHP-FPM', detail: 'FastCGI · /run/php/php-fpm.sock', port: 0, proc: /php-fpm/, bins: [], binGlob: 'php-fpm',
+    logFiles: ['/var/log/php-fpm.log'], configFiles: [] },
+  { id: 'node', name: 'Node.js', detail: 'Demo app · port 3000', port: 3000, proc: /node .*server\.js/, bins: [],
+    logFiles: [], configFiles: ['/root/app/server.js'] },
+  { id: 'mariadb', name: 'MariaDB', detail: 'SQL · port 3306', port: 3306, proc: /mariadbd|mysqld/, bins: ['/usr/sbin/mariadbd', '/usr/sbin/mysqld'],
+    logFiles: ['/var/log/mysql/error.log'], configFiles: ['/etc/mysql/mariadb.conf.d/99-androidvps.cnf', '/etc/mysql/my.cnf'] },
+  { id: 'postgresql', name: 'PostgreSQL', detail: 'SQL · port 5432', port: 5432, proc: /postgres/, bins: ['/usr/lib/postgresql'],
+    logFiles: [], configFiles: [] },
+  { id: 'supervisord', name: 'Supervisor', detail: 'Workers', port: 0, proc: /supervisord/, bins: ['/usr/bin/supervisord'],
+    logFiles: ['/var/log/supervisor/supervisord.log'], configFiles: ['/etc/supervisor/supervisord.conf'] },
+  { id: 'cron', name: 'Cron', detail: 'Scheduled jobs', port: 0, proc: /(^|\/)cron( |$)/, bins: ['/usr/sbin/cron'],
+    logFiles: [], configFiles: [] },
+  { id: 'ssh', name: 'OpenSSH', detail: 'Remote shell · port 2222', port: 2222, proc: /sshd/, bins: ['/usr/sbin/sshd'],
+    logFiles: ['/var/log/auth.log'], configFiles: ['/etc/ssh/sshd_config'] },
+  { id: 'tunnel', name: 'Cloudflare Tunnel', detail: 'Connector · token', port: 0, proc: /cloudflared/, bins: [],
+    logFiles: [], configFiles: ['/root/.cloudflared/config.yml'] },
+  { id: 'panel', name: 'Panel web', detail: 'Panel ini · port ' + PORT, port: PORT, proc: null, bins: [],
+    logFiles: [], configFiles: [] },
+];
+async function svcList2() {
+  return cached('services', 10000, async () => {
+    const ps = (await run('ps aux 2>/dev/null')).out;
+    const items = [];
+    for (const d of SVC2) {
+      const procUp = d.id === 'panel' ? true : (d.proc ? d.proc.test(ps) : false);
+      const open = d.port ? await new Promise(resolve => {
+        const s = net.connect({ host: '127.0.0.1', port: d.port, timeout: 350 });
+        s.on('connect', () => { s.destroy(); resolve(true); });
+        s.on('timeout', () => { s.destroy(); resolve(false); });
+        s.on('error', () => resolve(false));
+      }) : false;
+      let installed = procUp || open;
+      for (const b of d.bins) if (fs.existsSync(b)) installed = true;
+      if (d.binGlob) { try { if (fs.readdirSync('/usr/sbin').some(f => f.startsWith(d.binGlob))) installed = true; } catch (e) {} }
+      const up = procUp || open;
+      items.push({ id: d.id, name: d.name, detail: d.detail, port: d.port, up, installed,
+        status: up ? 'Running' : (installed ? 'Stopped' : 'Not installed'),
+        message: up ? 'Process is up' : (installed ? 'Stopped' : 'Not installed'),
+        actions: installed ? ['start', 'stop', 'restart', 'logs', 'config'] : [] });
+    }
+    return items;
+  });
+}
+async function svcAction2(id, action) {
+  const initMap = { mariadb: 'mariadb', postgresql: 'postgresql', ssh: 'ssh', cron: 'cron', supervisor: 'supervisor', supervisord: 'supervisor' };
+  if (id === 'panel' && action === 'restart') { setTimeout(() => process.exit(0), 300); return { ok: true, output: 'Panel restart…' }; }
+  if (id === 'nginx') {
+    const cmd = action === 'stop' ? 'nginx -s stop 2>&1; echo stopped'
+      : action === 'start' ? 'nginx -t 2>&1 && nginx 2>&1 && echo "nginx started"'
+      : 'nginx -t 2>&1 && (nginx -s reload 2>&1 || nginx 2>&1) && echo "nginx reload OK"';
+    const r = await run(cmd, { timeout: 20000, shell: '/bin/bash' }); _cache.delete('services');
+    return { ok: !r.err, output: r.out.trim() || 'OK' };
+  }
+  if (id === 'caddy') {
+    const cmd = action === 'stop' ? 'caddy stop 2>&1; echo stopped'
+      : 'caddy validate --config /etc/caddy/Caddyfile 2>&1 && (caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 || nohup caddy run --config /etc/caddy/Caddyfile --adapter caddyfile >/var/log/caddy.log 2>&1 &) && echo OK';
+    const r = await run(cmd, { timeout: 20000, shell: '/bin/bash' }); _cache.delete('services');
+    return { ok: !r.err, output: r.out.trim() || 'OK' };
+  }
+  if (id === 'php-fpm') {
+    const cmd = 'for s in /etc/init.d/php*-fpm; do [ -e "$s" ] && service "$(basename "$s")" ' + (action === 'stop' ? 'stop' : 'restart') + '; done; echo selesai';
+    const r = await run(cmd, { timeout: 30000, shell: '/bin/bash' }); _cache.delete('services');
+    return { ok: !r.err, output: r.out.trim() || 'OK' };
+  }
+  if (id === 'tunnel') {
+    const r = action === 'stop' ? stopTunnel() : startTunnel(); _cache.delete('services');
+    return r.error ? { error: r.error } : { ok: true, output: r.note || 'cloudflared ' + action };
+  }
+  const init = initMap[id];
+  if (init) {
+    if (!fs.existsSync('/etc/init.d/' + init)) {
+      if (id === 'supervisord' && action !== 'stop') {
+        const r = await run('supervisord -c /etc/supervisor/supervisord.conf 2>&1; supervisorctl update 2>&1; echo OK', { timeout: 20000, shell: '/bin/bash' });
+        _cache.delete('services'); return { ok: !r.err, output: r.out.trim() || 'OK' };
+      }
+      if (id === 'cron' && action !== 'stop') {
+        const r = await run('nohup /usr/sbin/cron -f >/dev/null 2>&1 & echo "cron started"', { timeout: 10000, shell: '/bin/bash' });
+        _cache.delete('services'); return { ok: true, output: r.out.trim() };
+      }
+      return { error: 'Script init ' + init + ' tidak ada di proot — start/stop dari aplikasi AndroidVPS.' };
+    }
+    const r = await run('service ' + init + ' ' + action + ' 2>&1; echo "exit $?"', { timeout: 40000, shell: '/bin/bash' });
+    _cache.delete('services');
+    return { ok: !r.err, output: r.out.trim() || 'OK' };
+  }
+  return { error: 'Aksi tidak tersedia di panel untuk service ini.' };
 }
 
 const LOGIN_HTML = `<!doctype html><html lang="id"><head><meta charset="utf-8">
@@ -685,7 +974,7 @@ button:hover{filter:brightness(1.07)}
 <label for="token">Token panel</label>
 <input id="token" type="password" name="token" placeholder="Token dari terminal HP" autocomplete="current-password" autofocus>
 <button type="submit">Masuk</button><div class="err">__ERR__</div>
-<div class="foot">Panel web v1.2.2<br>Token ada di terminal AndroidVPS:<br><code>cat ~/panel/.panel-token</code></div>
+<div class="foot">Panel web v1.3.0<br>Token ada di terminal AndroidVPS:<br><code>cat ~/panel/.panel-token</code></div>
 </form></body></html>`;
 
 const APP_HTML = `<!doctype html><html lang="id"><head><meta charset="utf-8">
@@ -816,11 +1105,20 @@ button.loading::after{content:"";width:13px;height:13px;margin-left:8px;border-r
  main{padding:18px 14px 110px}
  .kv{grid-template-columns:120px 1fr}
 }
+.eyebrow{font-size:12px;letter-spacing:.14em;color:var(--sub);font-weight:700;margin-bottom:6px}
+.sechead{display:flex;align-items:center;margin:26px 0 12px}.sechead h3{font-size:13px;letter-spacing:.08em;margin:0;color:var(--sub)}
+.svcrow{display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid #20242a}.svcrow:last-child{border-bottom:0}
+.svcrow .sub{color:var(--sub);font-size:13px}
+.oktxt{color:var(--ok)}.errtxt{color:var(--danger)}
+.chip{display:inline-flex;padding:6px 11px;border-radius:8px;background:var(--raised);border:1px solid var(--line);font-size:13px}
+.btn.big{padding:13px 20px;border-radius:12px;font-size:15px}
+.card.click{cursor:pointer}.sysgrid{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}
+select{background:var(--raised);border:1px solid var(--line);color:var(--text);border-radius:11px;padding:10px 13px}
 </style></head><body>
 <aside>
 <div class="brand"><div class="mark"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></div>
-<div><b>AndroidVPS</b><span>Panel web v1.2.2</span></div></div>
-<nav id="nav"><button data-v="dash" class="on" onclick="go('dash')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg>Dashboard</button><button data-v="services" class="" onclick="go('services')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>Services</button><button data-v="projects" class="" onclick="go('projects')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects</button><button data-v="files" class="" onclick="go('files')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>File</button><button data-v="term" class="" onclick="go('term')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>Terminal</button><button data-v="tunnel" class="" onclick="go('tunnel')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19a4.5 4.5 0 0 0 .4-9A7 7 0 0 0 4.3 12 4 4 0 0 0 6 19z"/></svg>Tunnel</button><button data-v="settings" class="" onclick="go('settings')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z"/></svg>Settings</button></nav>
+<div><b>AndroidVPS</b><span>Panel web v1.3.0</span></div></div>
+<nav id="nav"><button data-v="dash" class="on" onclick="go('dash')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg>Home</button><button data-v="services" class="" onclick="go('services')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>Services</button><button data-v="projects" class="" onclick="go('projects')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects</button><button data-v="files" class="" onclick="go('files')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>File</button><button data-v="term" class="" onclick="go('term')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>Terminal</button><button data-v="tunnel" class="" onclick="go('tunnel')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19a4.5 4.5 0 0 0 .4-9A7 7 0 0 0 4.3 12 4 4 0 0 0 6 19z"/></svg>Tunnel</button><button data-v="settings" class="" onclick="go('settings')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z"/></svg>Settings</button></nav>
 <div class="sidefoot"><span class="dot" id="sideDot"></span><span id="sideStat">Menghubungkan…</span><br><span id="sideHost"></span></div>
 </aside>
 <div id="errBanner"></div><main id="main"><div class="pagehead"><div><h2>Dashboard</h2><p>Monitoring server Debian di HP kamu</p></div></div><div class="card empty">Memuat dashboard…<br><span class="muted">Kalau tulisan ini tidak berubah lebih dari 10 detik, screenshot halaman ini dan kirim ke Muse.</span></div></main><noscript><div style="position:fixed;inset:auto 16px 16px 16px;background:#3a1515;border:1px solid #F06A6A;color:#ffd7d7;border-radius:12px;padding:14px 16px;z-index:99">JavaScript mati di browser ini, panel butuh JavaScript. Menu di kiri tetap terlihat; nyalakan JavaScript lalu refresh.</div></noscript>
@@ -1048,6 +1346,8 @@ function vTerm(){
  '</div></div>'+
  '<p class="muted" style="margin-top:14px">Command runner, bukan PTY penuh: warna ANSI dirender, cd persisten, timeout 30 detik. Program interaktif (nano, top) pakai terminal aplikasi AndroidVPS atau SSH. Ctrl Z/D tidak bisa menghentikan proses di mode ini.</p>';
  
+
+
 api('/api/stats').then(s=>{if($('cwdLbl'))$('cwdLbl').textContent=s.cwd+' $'});
  setTimeout(()=>$('cmd')&&$('cmd').focus(),50);
 }
@@ -1233,7 +1533,7 @@ async function svcDatabases(){
       (e.error?'<div class="sub">'+esc(e.error)+'</div>':'')+
       '<h4 style="margin:16px 0 8px">Database</h4>'+
       (e.databases.length?e.databases.map(n=>'<div class="row" style="margin:6px 0"><span class="mono" style="flex:1">'+esc(n)+'</span>'+
-        '<button class="btn sm danger" data-e="'+key+'" data-n="'+esc(n)+'" onclick="dbDrop(this)">Drop</button></div>').join('')
+        '<button class="btn sm" onclick="dbDetail(\\''+key+'\\',\\''+esc(n)+'\\')">Detail</button><button class="btn sm danger" data-e="'+key+'" data-n="'+esc(n)+'" onclick="dbDrop(this)">Drop</button></div>').join('')
         :'<div class="muted">Belum ada database aplikasi.</div>')+
       '<h4 style="margin:16px 0 8px">User</h4><div class="muted mono">'+(e.users.length?esc(e.users.join(', ')):'—')+'</div>'+
       '<div class="row" style="margin-bottom:0"><input id="dbNew-'+key+'" placeholder="nama database baru" style="flex:1;min-width:160px">'+
@@ -1751,26 +2051,8 @@ function battIcon(pct, charging){
 async function loadPhone(){
   let d; try{d=await api('/api/phone')}catch(e){return}
   const side=$('sideBatt');
-  if(side)side.innerHTML=d.battery?battIcon(d.battery.percent,/charg/i.test(d.battery.status))+' '+d.battery.percent+'%':'';
-  const box=$('phoneBox'); if(!box||view!=='dash')return;
-  const b=d.battery;
-  const charging=b&&/charg/i.test(b.status)&&!/discharg/i.test(b.status);
-  const card=(l,v,sub)=>'<div class="card fadeup"><div class="lbl">'+l+'</div><div class="val" style="font-size:20px">'+v+'</div><div class="sub">'+sub+'</div></div>';
-  box.innerHTML='<h3 class="sec">Status HP</h3><div class="grid">'+
-    card('Baterai', b?battIcon(b.percent,charging)+' '+b.percent+'%':'—',
-      b?esc(b.status||'')+(b.tempC!=null?' · '+b.tempC+'°C':'')+(b.voltageV?' · '+b.voltageV+' V':'')+(b.currentMa?' · '+b.currentMa+' mA':'')
-        :'tidak terbaca dari Debian (proot memblokir sysfs baterai)')+
-    card('Sinyal / Wi-Fi', d.wireless?esc(d.wireless.levelDbm)+' dBm':'—',
-      d.wireless?'link quality '+esc(d.wireless.linkQuality)+' · '+esc(d.wireless.iface)
-        :(d.ifaces.length?'interface aktif, kualitas sinyal tidak terbaca dari Debian':'tidak terbaca dari Debian'))+
-    card('Jaringan', d.ifaces.length?esc(d.ifaces[0].ip):'—',
-      d.ifaces.map(x=>esc(x.name)+' '+esc(x.ip)).join(' · ')||'tidak ada interface IPv4')+
-    card('Throughput', d.throughput?'↓ '+d.throughput.downKBs+' KB/s':'—',
-      d.throughput?'↑ '+d.throughput.upKBs+' KB/s · total ↓ '+fmt(d.throughput.totalRx)+' ↑ '+fmt(d.throughput.totalTx)
-        :'menghitung dari polling berikutnya')+
-    card('Ping 1.1.1.1', d.pingMs!=null?d.pingMs+' ms':'—', d.pingMs!=null?'TCP 443, dicek maks tiap 30 detik':'tidak terjangkau / timeout')+
-    card('Suhu CPU', d.cpuTempC!=null?d.cpuTempC+'°C':'—', d.cpuTempC!=null?'thermal zone Debian':'tidak terbaca dari Debian')+
-    '</div>';
+  if(side)side.innerHTML=d.battery?battIcon(d.battery.percent,/charg/i.test(d.battery.status)&&!/discharg/i.test(d.battery.status))+' '+d.battery.percent+'%':'';
+  const box=$('phoneBox'); if(box&&view==='dash')box.innerHTML=phoneCards(d);
 }
 const _vDash2=vDash;
 vDash=async function(){
@@ -1781,7 +2063,7 @@ vDash=async function(){
   if(sum&&sum.nextSibling)main.insertBefore(sec,sum.nextSibling); else main.appendChild(sec);
   loadPhone();
 };
-setInterval(()=>{if(view==='dash')loadPhone()},15000);
+setInterval(()=>{if(view==='dash'&&!document.hidden)loadPhone()},60000);
 /* sidebar footer baterai */
 (function(){
   const foot=document.querySelector('.sidefoot');
@@ -1835,8 +2117,8 @@ function startLive(){
       if(ss)ss.textContent='Load '+d.load[0]+' · RAM '+fmt(d.ramTotal-d.ramUsed)+' bebas';
       if(view==='dash'&&d.phone){
         const side=$('sideBatt');
-        if(side&&d.phone.battery)side.innerHTML=battIcon(d.phone.battery.percent,/charg/i.test(d.phone.battery.status))+' '+d.phone.battery.percent+'%';
-        loadPhone();
+        if(side&&d.phone.battery)side.innerHTML=battIcon(d.phone.battery.percent,/charg/i.test(d.phone.battery.status)&&!/discharg/i.test(d.phone.battery.status))+' '+d.phone.battery.percent+'%';
+        const box=$('phoneBox'); if(box)box.innerHTML=phoneCards(d.phone);
       }
     }catch(err){}
   });
@@ -1899,9 +2181,368 @@ vSettings=async function(){
   $('rmOff').onclick=async()=>{const d=await post('/api/settings/rootmode',{on:false});toast(d.error||'Mode root mati',!!d.error);refresh()};
 };
 
+/* ===== v1.3.0 UI rombak samain APK (label Inggris, kartu Panel, pill, segmented) ===== */
+function pill(status){const c=status==='Running'?'':status==='Starting'?'warn':status==='Error'?'down':'warn';
+ return '<span class="badge '+c+'"><span class="dot'+(status==='Running'?'':' down')+'" style="margin:0"></span>'+esc(status)+'</span>'}
+function secHead(t,act){return '<div class="sechead"><h3>'+t+'</h3><div class="spacer"></div>'+(act||'')+'</div>'}
+function phoneCards(d){
+ const b=d.battery,charging=b&&/charg/i.test(b.status)&&!/discharg/i.test(b.status);
+ const card=function(l,v,sub){return '<div class="card fadeup"><div class="lbl">'+l+'</div><div class="val" style="font-size:20px">'+v+'</div><div class="sub">'+sub+'</div></div>'};
+ const sig=d.signal,wifi=d.wifi;
+ return '<div class="grid">'+
+  card('Battery',b?battIcon(b.percent,charging)+' '+b.percent+'%':'—',
+   b?esc(b.status||'')+(b.tempC!=null?' · '+b.tempC+'°C':'')+(b.voltageV?' · '+b.voltageV+' V':'')+(b.viaRoot?' · via root':'')
+    :'tidak terbaca dari Debian — aktifkan Mode root + Tes akses root di Settings')+
+  card('Signal',sig&&sig.dbm!=null?sig.dbm+' dBm':(d.wireless?esc(d.wireless.levelDbm)+' dBm':'—'),
+   sig?esc([sig.operator,sig.type,sig.asu!=null?'ASU '+sig.asu:''].filter(Boolean).join(' · ')||'via root')
+    :(d.wireless?'Wi-Fi link quality '+esc(d.wireless.linkQuality):'tidak terbaca dari Debian'))+
+  card('Wi-Fi / Network',wifi&&wifi.ssid?esc(wifi.ssid):(d.ifaces.length?esc(d.ifaces[0].ip):'—'),
+   (wifi&&wifi.rssi!=null?'RSSI '+wifi.rssi+' dBm'+(wifi.linkSpeedMbps?' · '+wifi.linkSpeedMbps+' Mbps':'')+' · ':'')+
+   (d.ifaces.map(function(x){return esc(x.name)+' '+esc(x.ip)}).join(' · ')||'no IPv4 interface'))+
+  card('Network rate',d.throughput?'↓ '+d.throughput.downKBs+' KB/s':'—',
+   d.throughput?'↑ '+d.throughput.upKBs+' KB/s · total ↓ '+fmt(d.throughput.totalRx)+' ↑ '+fmt(d.throughput.totalTx):'menghitung…')+
+  card('Ping 1.1.1.1',d.pingMs!=null?d.pingMs+' ms':'—','TCP 443, maks tiap 30 detik')+
+  card('CPU temp',d.cpuTempC!=null?d.cpuTempC+'°C':'—',d.cpuTempC!=null?'thermal zone Debian':'tidak terbaca dari Debian')+
+  '</div>';
+}
+async function serverAct(action,btn){
+ if(action==='stop'&&!confirm('Stop server? Project + tunnel panel dimatikan, panel web tetap jalan.'))return;
+ spinBtn(btn,true);const d=await post('/api/server/action',{action});spinBtn(btn,false);
+ toast(d.error||(action==='start'?'Server starting…':'Server stopped'),!!d.error);
+ if(d.output)showLog('Server '+action,d.output);
+ setTimeout(function(){go('dash')},900);
+}
+vDash=async function(){
+ $('main').innerHTML='<div class="eyebrow">ANDROIDVPS</div><div class="pagehead"><div><h2 id="homeTitle">Server</h2><p id="homeSub">Debian is serving on this network.</p></div><div class="spacer"></div><span id="homePill"></span></div>'+
+ '<div class="card" id="sysPanel"><div class="sechead"><h3>System</h3><div class="spacer"></div><span class="muted" id="sysMeta">memuat…</span></div><div id="sysGrid">'+skel(2)+'</div>'+
+ '<canvas id="spark" width="900" height="64"></canvas><div class="sub muted" id="sparkLbl">CPU · last 60s</div></div>'+
+ '<div class="row"><button class="btn primary big" onclick="serverAct(\\'start\\',this)">▶ Start server</button><button class="btn big" onclick="serverAct(\\'stop\\',this)">■ Stop server</button><span id="lanUrl"></span></div>'+
+ secHead('SERVICES','<a onclick="go(\\'services\\')">Manage</a>')+'<div class="card" id="homeSvc"><div class="empty">Memuat…</div></div>'+
+ '<div class="card click" onclick="go(\\'tunnel\\')" id="homeTun" style="margin-top:14px"><div class="svc"><div class="ic">'+ICONS.tunnel+'</div><div style="flex:1"><b>Cloudflare Tunnel</b><div class="sub" id="homeTunSub">Memuat…</div></div><span id="homeTunPill"></span></div></div>'+
+ secHead('STATUS HP')+'<div id="phoneBox">'+skel(3)+'</div>'+
+ secHead('ACTIVITY')+'<div class="card"><pre id="actLog" style="border:0;padding:0;background:none">Memuat…</pre></div>';
+ dash13();
+};
+async function dash13(){
+ let s;try{s=await api('/api/stats')}catch(e){if($('sysGrid'))$('sysGrid').innerHTML='<div class="empty">Gagal memuat status: '+esc(e.message)+'</div>';return}
+ if(view!=='dash')return;
+ const load1=parseFloat(s.load)||0;loadHist.push(load1);if(loadHist.length>60)loadHist.shift();
+ const ramUsed=s.memTotal-s.memAvail,ramP=pct(ramUsed,s.memTotal);
+ const df=String(s.disk||'').split(/\\s+/),diskP=parseInt((df[4]||'').replace('%',''))||0;
+ const cpuPct=Math.min(100,Math.round(load1/Math.max(1,s.cpus)*100));
+ $('sysMeta').textContent=s.cpus+' cores · panel '+s.panelUptime;
+ $('sysGrid').innerHTML='<div class="grid sysgrid">'+
+  '<div><div class="lbl">CPU</div><div class="val">'+cpuPct+'%</div><div class="sub">load '+esc(s.load)+'</div>'+bar(cpuPct)+'</div>'+
+  '<div><div class="lbl">RAM</div><div class="val" style="font-size:19px">'+fmt(ramUsed)+' / '+fmt(s.memTotal)+'</div><div class="sub">'+ramP+'% terpakai</div>'+bar(ramP)+'</div>'+
+  '<div><div class="lbl">Storage</div><div class="val" style="font-size:19px">'+esc(df[2]||'—')+' / '+esc(df[1]||'—')+'</div><div class="sub">'+diskP+'% · bebas '+esc(df[3]||'—')+'</div>'+bar(diskP)+'</div>'+
+  '<div><div class="lbl">Network</div><div class="val" style="font-size:19px" id="netRate">—</div><div class="sub" id="netTotal">↓ — ↑ —</div></div></div>';
+ drawSpark(s.cpus);
+ try{const d=await api('/api/services/list');if(view!=='dash')return;
+  const up=d.items.filter(function(x){return x.up}).length;
+  $('homeTitle').textContent=up?'Server running':'Server stopped';
+  $('homeSub').textContent=up?'Debian is serving on this network.':'A Debian server, on this phone.';
+  $('homePill').innerHTML=pill(up?'Running':'Stopped');
+  $('homeSvc').innerHTML=d.items.filter(function(x){return x.installed}).map(function(x){
+   return '<div class="svcrow"><span class="dot'+(x.up?'':' down')+'"></span><div style="flex:1"><b>'+esc(x.name)+'</b><div class="sub">'+esc(x.detail)+'</div></div><span class="'+(x.up?'oktxt':'muted')+'">'+esc(x.status)+'</span></div>'}).join('')
+   ||'<div class="empty">Install the stack to add nginx, PHP, Node.js and MariaDB.</div>';
+ }catch(e){}
+ try{const t=await api('/api/tunnel/full');if(view!=='dash')return;
+  $('homeTunSub').textContent=!t.managed.tokenSaved?'Paste a tunnel token to publish this server.'
+   :t.running?'Connected'+(t.connections?' · '+t.connections+' connection(s)':''):'Token saved. Start the server to connect.';
+  $('homeTunPill').innerHTML=pill(!t.managed.tokenSaved?'Stopped':t.running?'Running':'Stopped');
+ }catch(e){}
+ try{const ph=await api('/api/phone');if(view!=='dash')return;
+  $('phoneBox').innerHTML=phoneCards(ph);
+  if(ph.throughput&&$('netRate')){$('netRate').textContent='↓ '+ph.throughput.downKBs+' KB/s ↑ '+ph.throughput.upKBs+' KB/s';
+   $('netTotal').textContent='↓ '+fmt(ph.throughput.totalRx)+' ↑ '+fmt(ph.throughput.totalTx)}
+  const ip=ph.ifaces&&ph.ifaces[0]&&ph.ifaces[0].ip;
+  if(ip&&$('lanUrl'))$('lanUrl').innerHTML='<a class="btn" href="http://'+esc(ip)+':8080" target="_blank">http://'+esc(ip)+':8080</a>';
+ }catch(e){}
+ try{const a=await api('/api/activity');if(view==='dash'&&$('actLog'))
+  $('actLog').textContent=(a.log||'Ready.')+'\\n(sejak panel start '+a.startedAt+')'}catch(e){}
+}
+/* Services segmented APK */
+let svcTab13='processes';
+function svcTabGo13(t){svcTab13=t;vServices()}
+vServices=async function(){
+ $('main').innerHTML=head('Services','Supervised processes, runtimes, databases and schedules.')+
+ tabsHtml([['processes','Processes'],['runtimes','Runtimes'],['databases','Databases'],['schedules','Schedules']],svcTab13,'svcTabGo13')+
+ '<div id="svcBody">'+skel(3)+'</div>';
+ if(svcTab13==='processes')svcProcesses();
+ else if(svcTab13==='runtimes')svcRuntimes13();
+ else if(svcTab13==='databases')svcDatabases();
+ else svcSchedules();
+};
+async function svcProcesses(){
+ const d=await api('/api/services/list');if(view!=='services'||svcTab13!=='processes')return;
+ const items=d.items.filter(function(x){return x.installed||x.id==='panel'});
+ $('svcBody').innerHTML=items.length?items.map(function(s){
+  return '<div class="card fadeup" style="margin-bottom:12px"><div class="svc"><span class="dot'+(s.up?'':' down')+'" style="width:10px;height:10px"></span>'+
+  '<div style="flex:1;min-width:160px"><b>'+esc(s.name)+'</b><div class="sub">'+esc(s.detail)+'</div></div>'+pill(s.status)+'</div>'+
+  '<div class="sub" style="margin-top:8px">'+esc(s.message)+'</div>'+
+  '<div class="row" style="margin-bottom:0"><span class="muted">'+(s.up?'Process is up':'Stopped')+'</span><div class="spacer"></div>'+
+  '<button class="btn sm" onclick="svcDetail(\\''+s.id+'\\')">Logs / Detail</button>'+
+  (s.up?'<button class="btn sm danger" onclick="svcAct13(this)" data-id="'+s.id+'" data-a="stop">■ Stop</button>'
+       :'<button class="btn sm primary" onclick="svcAct13(this)" data-id="'+s.id+'" data-a="start">▶ Start</button>')+
+  '<button class="btn sm" onclick="svcAct13(this)" data-id="'+s.id+'" data-a="restart">Restart</button></div></div>'}).join('')
+  :'<div class="card empty">No services installed. Install the stack from Home.</div>';
+}
+async function svcAct13(btn){
+ if(btn.dataset.a==='stop'&&!confirm('Stop service ini?'))return;
+ spinBtn(btn,true);const d=await post('/api/service/action2',{id:btn.dataset.id,action:btn.dataset.a});
+ spinBtn(btn,false);toast(d.error||d.output||'OK',!!d.error);setTimeout(vServices,800);
+}
+async function svcDetail(id){
+ modal('<h3 style="margin:0 0 10px">Memuat…</h3>');
+ const d=await api('/api/service/detail?id='+encodeURIComponent(id));
+ if(d.error){toast(d.error,true);closeModal();return}
+ modal('<h3 style="margin:0 0 4px">'+esc(d.item.name)+' '+pill(d.item.status)+'</h3><div class="sub muted">'+esc(d.item.detail)+' · '+esc(d.item.message)+'</div>'+
+  (d.supervisor&&d.supervisor.length?'<div class="lbl" style="margin-top:14px">Workers</div>'+d.supervisor.map(function(w){return '<div class="mono sub">'+esc(w.name)+' — '+esc(w.command)+'</div>'}).join(''):'')+
+  '<div class="lbl" style="margin-top:14px">Logs'+(d.logFile?' · '+esc(d.logFile):'')+'</div><pre>'+ansiHtml(d.log)+'</pre>'+
+  (d.configs.length?'<div class="lbl" style="margin-top:14px">Config</div>'+d.configs.map(function(c){
+    return '<div class="row"><span class="mono" style="flex:1">'+esc(c)+'</span><button class="btn sm" onclick="svcConfig(\\''+esc(c)+'\\')">Edit</button></div>'}).join(''):'')+
+  '<div class="row" style="margin-bottom:0"><button class="btn" onclick="svcDetail(\\''+id+'\\')">Refresh log</button><button class="btn" onclick="closeModal()">Close</button></div>');
+}
+async function svcConfig(file){
+ const d=await api('/api/service/config?path='+encodeURIComponent(file));
+ if(d.error){toast(d.error,true);return}
+ modal('<h3 style="margin:0 0 10px">Edit config</h3><div class="mono sub">'+esc(file)+'</div>'+
+  '<textarea id="cfgBody" style="min-height:44vh;margin-top:10px">'+esc(d.content)+'</textarea>'+
+  '<div class="row" style="margin-bottom:0"><button class="btn primary" id="cfgSave">Save</button><button class="btn" onclick="closeModal()">Cancel</button></div>');
+ $('cfgSave').onclick=async function(){const r=await post('/api/service/config',{path:file,content:$('cfgBody').value});
+  toast(r.error||r.note,!!r.error);if(!r.error)closeModal()};
+}
+async function svcRuntimes13(){
+ const d=await api('/api/runtimes/catalog');if(view!=='services'||svcTab13!=='runtimes')return;
+ const installed={};(d.items||[]).forEach(function(x){installed[x.name.toLowerCase()]=x});
+ function isInst(cat,ver){
+  return (d.items||[]).some(function(x){const n=x.name.toLowerCase();
+   if(cat==='php')return n==='php '+ver&&x.installed;
+   if(cat==='node')return n.indexOf('node')===0&&x.version.indexOf(ver)===1||n==='node '+ver;
+   if(cat==='go')return n.indexOf('go')===0&&x.version.indexOf(ver)>=0;
+   if(cat==='python')return n==='python'&&x.version.indexOf(ver)===0;
+   return n.indexOf(cat)===0&&x.installed});
+ }
+ $('svcBody').innerHTML=d.catalog.map(function(c){
+  const any=c.versions.some(function(v){return isInst(c.id,v)});
+  return '<div class="card fadeup" style="margin-bottom:12px"><div class="svc"><b style="flex:1">'+esc(c.label)+'</b>'+
+   (any?'<span class="badge">installed</span>':'<span class="muted">not installed</span>')+'</div>'+
+   (!any?'<div class="sub">'+esc(c.desc)+'</div>':'')+
+   '<div class="row" style="margin-bottom:0">'+c.versions.map(function(v){
+     const inst=isInst(c.id,v);
+     return '<span class="chip">'+esc(c.label+(v?' '+v:''))+(inst?' ✓':'')+'</span>'+
+      (inst?((c.id==='php'||c.id==='node'||c.id==='go')?'<button class="btn sm" onclick="rtAct(this)" data-id="'+c.id+'" data-v="'+v+'" data-a="default">Set default</button>':'')+
+            '<button class="btn sm danger" onclick="rtAct(this)" data-id="'+c.id+'" data-v="'+v+'" data-a="uninstall">Remove</button>'
+           :'<button class="btn sm primary" onclick="rtAct(this)" data-id="'+c.id+'" data-v="'+v+'" data-a="install">Install'+(v?' '+v:'')+'</button>');
+   }).join('')+
+   '<button class="btn sm" onclick="rtLog(\\''+c.id+'\\')">Log</button></div></div>'}).join('')+
+  '<p class="muted">Install/remove jalan di Debian dengan perintah yang sama seperti APK, log streaming di tombol Log. Satu operasi sekali jalan.</p>';
+}
+async function rtAct(btn){
+ const a=btn.dataset.a;
+ let confirmTxt='';
+ if(a==='uninstall'){confirmTxt=prompt('Uninstall '+btn.dataset.id+' '+btn.dataset.v+'? Ketik HAPUS');if(confirmTxt!=='HAPUS')return}
+ if(a==='install'&&!confirm('Install '+btn.dataset.id+' '+btn.dataset.v+'? Butuh internet, bisa beberapa menit.'))return;
+ spinBtn(btn,true);
+ const d=await post('/api/runtimes/action',{id:btn.dataset.id,version:btn.dataset.v,action:a,confirm:confirmTxt});
+ spinBtn(btn,false);toast(d.error||('Working… '+(d.job?d.job.label:'')),!!d.error);
+ if(!d.error)rtLog(btn.dataset.id,true);
+}
+async function rtLog(id,live){
+ const show=async function(){const d=await api('/api/runtimes/log?id='+id);
+  showLog('Runtime log · '+id,(d.jobs.length?d.jobs.map(function(j){return j.label+(j.running?' · Working…':' · exit '+j.exitCode)}).join('\\n')+'\\n':'')+d.log);
+  return d};
+ const d=await show();
+ if(live||d.jobs.some(function(j){return j.running})){
+  const iv=setInterval(async function(){if(!document.querySelector('.modal pre')){clearInterval(iv);return}
+   const x=await show();if(!x.jobs.some(function(j){return j.running})){clearInterval(iv);toast('Operasi runtime selesai');vServices()}},3000);
+ }
+}
+/* Projects kartu APK + detail */
+vProjects=async function(){
+ $('main').innerHTML='<div class="pagehead"><div><h2>Projects</h2><p id="projSub">Sites, apps and workers with their own port and runtime.</p></div><div class="spacer"></div>'+
+ '<button class="btn primary" onclick="projForm(null)">＋ New</button> '+
+ '<a class="btn" href="/api/projects/manifest">Export</a> '+
+ '<label class="btn" style="cursor:pointer">Import<input type="file" class="hide" accept=".json" onchange="projImport(this)"></label></div>'+
+ '<div id="projBody">'+skel(3)+'</div>';
+ const d=await api('/api/projects/list');if(view!=='projects')return;
+ projCache=d.items||[];
+ const totalDisk=projCache.reduce(function(a,p){return a+(p.disk||0)},0);
+ if(totalDisk)$('projSub').textContent='Sites, apps and workers · '+fmt(totalDisk)+' on disk.';
+ $('projBody').innerHTML=projCache.length?projCache.map(function(p){
+  const status=p.running?'Running':(p.enabled?'Stopped':'Stopped');
+  return '<div class="card fadeup" style="margin-bottom:12px"><div class="svc"><span class="dot'+(p.running?'':' down')+'" style="width:10px;height:10px"></span>'+
+   '<div style="flex:1;min-width:170px"><b>'+esc(p.name)+'</b><div class="sub">'+esc(p.runtime)+(p.version?' '+esc(p.version):'')+' · '+esc(p.mode||'direct')+(p.port?' · :'+p.port:'')+(p.storage==='shared'?' · shared':'')+'</div></div>'+pill(status)+'</div>'+
+   '<div class="mono sub">'+esc(p.path)+'</div>'+
+   (p.command?'<div class="mono sub">'+esc(p.command)+'</div>':'')+
+   (p.webRoot&&p.webRoot!=='.'?'<div class="sub">web root: '+esc(p.webRoot)+'</div>':'')+
+   '<div class="sub">'+(p.disk!=null?fmt(p.disk)+' on disk · ':'')+(p.health?(p.health.code?'<span class="oktxt">Healthy · HTTP '+p.health.code+' · '+p.health.ms+' ms</span>':'<span class="errtxt">No response on port '+p.port+'</span>'):'')+
+   (p.domain?' · '+esc(p.domain):'')+'</div>'+
+   '<div class="row" style="margin-bottom:0">'+
+   (p.running?'<button class="btn sm danger" onclick="projAct(this)" data-id="'+esc(p.id)+'" data-a="stop">Stop</button>'
+             :'<button class="btn sm primary" onclick="projAct(this)" data-id="'+esc(p.id)+'" data-a="start">Start</button>')+
+   '<button class="btn sm" onclick="projAct(this)" data-id="'+esc(p.id)+'" data-a="restart">Restart</button>'+
+   '<button class="btn sm" onclick="projDetail(\\''+esc(p.id)+'\\')">Detail / Logs</button>'+
+   '<button class="btn sm" onclick="openInTerm(\\''+esc(p.path)+'\\')">Terminal</button>'+
+   (p.source==='panel'?'<button class="btn sm" onclick="projEdit(this)" data-id="'+esc(p.id)+'">Edit</button>'+
+     '<button class="btn sm danger" onclick="projDel(this)" data-id="'+esc(p.id)+'">Remove</button>'
+    :'<button class="btn sm primary" onclick="projAdopt(this)" data-p="'+esc(p.path)+'">Adopt</button>')+
+   '</div></div>'}).join('')
+  :'<div class="card empty"><b>No projects yet</b><br>Create a PHP site, a Node app, a static page or a queue worker. Each project gets its own port and generated server config.<br><a onclick="projForm(null)">Create the first project</a></div>';
+};
+let projDetailTab='overview',projDetailId='';
+async function projDetail(id,tab){
+ projDetailId=id;projDetailTab=tab||'overview';
+ modal('<h3 style="margin:0">Memuat project…</h3>');
+ const d=await api('/api/projects/detail?id='+encodeURIComponent(id));
+ if(d.error){toast(d.error,true);closeModal();return}
+ const p=d.project;
+ let body='';
+ if(projDetailTab==='overview'){
+  body='<dl class="kv"><dt>Runtime</dt><dd>'+esc(p.runtime)+(p.version?' '+esc(p.version):'')+'</dd><dt>Mode</dt><dd>'+esc(p.mode||'direct')+'</dd>'+
+  '<dt>Port</dt><dd>'+(p.port||'—')+'</dd><dt>Path</dt><dd class="mono">'+esc(p.path)+'</dd>'+
+  '<dt>Command</dt><dd class="mono">'+esc(p.command||'(default)')+'</dd><dt>Web root</dt><dd>'+esc(p.webRoot||'.')+'</dd>'+
+  '<dt>Health</dt><dd>'+(p.health?(p.health.code?'Healthy · HTTP '+p.health.code+' · '+p.health.ms+' ms':'No response on port '+p.port):'—')+'</dd>'+
+  '<dt>Domain</dt><dd>'+esc(p.domain||'—')+'</dd></dl>'+
+  (d.git?'<div class="lbl" style="margin-top:14px">Git</div><pre>'+esc(d.git)+'</pre><div class="row"><button class="btn sm primary" onclick="projGit(\\'pull\\')">Git pull</button><button class="btn sm" onclick="projGit(\\'status\\')">Git status</button></div>':'')+
+  '<div class="row"><button class="btn sm" onclick="openInFiles(\\''+esc(p.path)+'\\');closeModal()">Files</button>'+
+  '<button class="btn sm" onclick="openInTerm(\\''+esc(p.path)+'\\');closeModal()">Terminal</button>'+
+  '<button class="btn sm" onclick="projVhostById(\\''+esc(p.id)+'\\')">Vhost</button></div>';
+ }else if(projDetailTab==='logs'){
+  body='<pre id="projLogPre">'+ansiHtml(d.log)+'</pre><div class="row"><button class="btn sm" onclick="projDetail(projDetailId,\\'logs\\')">Refresh</button><span class="muted">auto-refresh 3 detik selama modal terbuka</span></div>';
+ }else if(projDetailTab==='env'){
+  const keys=Object.keys(d.env||{});
+  body='<p class="muted">.env di folder project'+(d.envExists?'':' (belum ada, akan dibuat)')+'. Restart project supaya berlaku.</p>'+
+   '<div id="envRows">'+(keys.length?keys.map(function(k){return envRow(k,d.env[k])}).join(''):envRow('',''))+'</div>'+
+   '<div class="row"><button class="btn sm" onclick="document.getElementById(\\'envRows\\').insertAdjacentHTML(\\'beforeend\\',envRow(\\'\\',\\'\\'))">＋ Tambah variabel</button>'+
+   '<button class="btn sm primary" onclick="projEnvSave(\\''+esc(p.id)+'\\')">Save .env</button></div>';
+ }else if(projDetailTab==='domain'){
+  body='<p class="muted">Hostname publik project ini. Route lokal tersimpan di panel; route publik tetap Apply routes di Tunnel/Cloudflare.</p>'+
+   '<input id="domIn" style="width:100%" placeholder="app.example.com" value="'+esc(p.domain||'')+'">'+
+   '<div class="row"><button class="btn primary" onclick="projDomainSave(\\''+esc(p.id)+'\\')">Save domain</button></div>'+
+   (d.routes.length?'<div class="sub">Route lokal: '+d.routes.map(function(r){return esc(r.hostname)+' → '+r.port}).join(', ')+'</div>':'');
+ }else{
+  body='<p class="muted">Settings project: nama, port, command, web root, version.</p><div class="row">'+
+   (p.source==='panel'?'<button class="btn primary" onclick="closeModal();projEditById(\\''+esc(p.id)+'\\')">Edit project</button>'
+                     :'<button class="btn primary" onclick="projAdoptPath(\\''+esc(p.path)+'\\')">Adopt project</button>')+
+   '<button class="btn" onclick="projActById(\\''+esc(p.id)+'\\',\\'restart\\')">Restart</button></div>';
+ }
+ modal('<h3 style="margin:0 0 4px">'+esc(p.name)+' '+pill(p.running?'Running':'Stopped')+'</h3>'+
+  '<div class="sub muted">'+esc(p.runtime)+' · :'+(p.port||'—')+' · '+esc(p.path)+'</div>'+
+  tabsHtml([['overview','Overview'],['logs','Logs'],['env','Env'],['domain','Domain'],['settings','Settings']],projDetailTab,'projDetailTabGo')+
+  body+'<div class="row" style="margin-bottom:0"><button class="btn" onclick="closeModal()">Close</button></div>');
+ if(projDetailTab==='logs'){
+  const iv=setInterval(async function(){const el=$('projLogPre');if(!el){clearInterval(iv);return}
+   try{const x=await api('/api/projects/detail?id='+encodeURIComponent(projDetailId));
+    el.innerHTML=ansiHtml(x.log);el.scrollTop=el.scrollHeight}catch(e){}},3000);
+ }
+}
+function projDetailTabGo(t){projDetail(projDetailId,t)}
+function envRow(k,v){return '<div class="row envrow"><input class="envk" placeholder="KEY" value="'+esc(k)+'" style="flex:1;min-width:110px"><input class="envv" placeholder="value" value="'+esc(v)+'" style="flex:2;min-width:140px"><button class="btn sm danger" onclick="this.parentNode.remove()">×</button></div>'}
+async function projEnvSave(id){
+ const env={};document.querySelectorAll('.envrow').forEach(function(r){
+  const k=r.querySelector('.envk').value.trim();if(k)env[k]=r.querySelector('.envv').value});
+ const d=await post('/api/projects/env',{id:id,env:env});toast(d.error||d.note,!!d.error);
+}
+async function projDomainSave(id){
+ const d=await post('/api/projects/domain',{id:id,hostname:$('domIn').value.trim()});
+ toast(d.error||d.note,!!d.error);if(!d.error)vProjects();
+}
+async function projGit(action){
+ const d=await post('/api/projects/git',{id:projDetailId,action:action});
+ showLog('Git '+action,d.error||d.output||'OK');
+}
+function projEditById(id){const p=projCache.find(function(x){return x.id===id});if(p)projForm(p)}
+async function projActById(id,a){const d=await post('/api/projects/action',{id:id,action:a});toast(d.error||'OK',!!d.error);closeModal();vProjects()}
+async function projVhostById(id){const d=await post('/api/projects/action',{id:id,action:'vhost'});showLog('Vhost',d.error||d.vhost||d.output||'OK')}
+async function projAdoptPath(path){const d=await post('/api/projects/adopt',{path:path});toast(d.error||'Project diadopsi',!!d.error);closeModal();vProjects()}
+/* Tunnel APK */
+vTunnel=async function(){
+ $('main').innerHTML=head('Cloudflare Tunnel','Publish this phone without opening a port on your router.')+'<div id="tunBody">'+skel(3)+'</div>';
+ const d=await api('/api/tunnel/full');if(view!=='tunnel')return;
+ window._tunRoutes=d.routes||[];
+ $('tunBody').innerHTML=
+ '<div class="card fadeup"><div class="lbl">Connector token</div>'+
+ '<div class="sub">Cloudflare Zero Trust → Networks → Tunnels → your tunnel → Install connector. Copy the token after --token.</div>'+
+ '<div class="row"><input id="tunTok" type="password" style="flex:1;min-width:200px" placeholder="'+(d.managed.tokenSaved?'token tersimpan (tersembunyi)':'eyJhIjoi…')+'">'+
+ '<button class="btn" onclick="var i=$(\\'tunTok\\');i.type=i.type===\\'password\\'?\\'text\\':\\'password\\'">Show/Hide</button>'+
+ '<button class="btn primary" onclick="tunSaveToken(this)">Save token</button>'+
+ (d.managed.tokenSaved?'<button class="btn danger" onclick="tunDelToken()">Delete</button>':'')+'</div></div>'+
+ '<div class="card fadeup" style="margin-top:14px"><div class="svc"><span class="dot'+(d.running?'':' down')+'" style="width:10px;height:10px"></span>'+
+ '<div style="flex:1"><b>Connector</b><div class="sub">'+(!d.managed.tokenSaved?'No connector token saved':d.running?'Connected'+(d.connections?' · '+d.connections+' connection(s)':'')+(d.external?' · dari aplikasi':' · panel-managed'):'Not started')+
+ (d.managed.version?' · '+esc(d.managed.version):'')+'</div></div>'+pill(d.running?'Running':'Stopped')+'</div>'+
+ (d.lastError?'<div class="sub errtxt">'+esc(d.lastError)+'</div>':'')+
+ '<div class="row" style="margin-bottom:0">'+
+ (d.managed.binary?'':'<button class="btn primary" onclick="tunInstall(this)">Install cloudflared</button>')+
+ (d.running&&!d.external?'<button class="btn danger" onclick="tunAct(this,\\'stop\\')">Stop tunnel</button>'
+  :'<button class="btn primary" onclick="tunAct(this,\\'start\\')">Start tunnel</button>')+
+ '<button class="btn" onclick="tunAct(this,\\'restart\\')">Restart</button>'+
+ '<button class="btn" onclick="tunLog(this)">Logs</button></div></div>'+
+ secHead('PUBLIC ROUTES')+
+ '<div class="card fadeup"><div class="sub">Route lokal panel (hostname → port). Apply ke Cloudflare butuh API token — dari aplikasi AndroidVPS → Tunnel, atau dashboard Cloudflare. Panel tidak menyimpan API token.</div>'+
+ '<div class="row"><input id="rtHost" placeholder="app.example.com" style="flex:1;min-width:170px"><input id="rtPort" type="number" placeholder="8091" style="width:110px">'+
+ '<button class="btn primary" onclick="tunRouteSave(this)">Add</button></div>'+
+ ((d.routes&&d.routes.length)?d.routes.map(function(r){
+   return '<div class="svcrow"><div style="flex:1"><b>'+esc(r.hostname)+'</b><div class="sub">→ 127.0.0.1:'+r.port+(r.project?' · '+esc(r.project):'')+'</div></div>'+
+   '<button class="btn sm" onclick="tunTestRoute(this)" data-h="'+esc(r.hostname)+'" data-p="'+r.port+'">Test</button>'+
+   '<button class="btn sm danger" onclick="tunRouteDel(this)" data-h="'+esc(r.hostname)+'">Remove</button></div>'}).join('')
+  :'<div class="empty">No routes yet. Add app.example.com → 8080 to publish a project.</div>')+
+ ((d.detectedRoutes&&d.detectedRoutes.length)?'<div class="lbl" style="margin-top:14px">Terdeteksi dari config/vhost</div>'+
+   d.detectedRoutes.map(function(r){return '<div class="sub mono">'+esc(r.hostname)+' → '+esc(r.service)+'</div>'}).join(''):'')+
+ '</div>'+
+ secHead('ROUTE LOG')+'<div class="card"><pre style="border:0;padding:0;background:none">'+ansiHtml((d.log||'No output yet.').split('\\n').slice(-20).join('\\n'))+'</pre></div>';
+};
+/* Settings APK sections */
+const _vSettings13=vSettings;
+vSettings=async function(){
+ await _vSettings13();
+ const main=$('main');if(!main||view!=='settings')return;
+ const extra=document.createElement('div');
+ extra.innerHTML=secHead('DEVICE')+
+ '<div class="card"><b>Battery optimization</b><div class="sub">Di aplikasi AndroidVPS → Settings → Battery optimization → Request exemption. Android tidak akan membekukan server saat layar mati. Panel web tidak bisa meminta izin ini.</div>'+
+ '<div class="sub" style="margin-top:10px">Phantom process killer (Android 12+):</div><pre>adb shell device_config put activity_manager max_phantom_processes 2147483647</pre></div>'+
+ secHead('ROOT / STATUS HP')+
+ '<div class="card"><b>Tes akses root</b><div class="sub">Cek su Android terjangkau dari Debian untuk baterai/sinyal. Hasil mentah ringkas, tanpa rahasia — screenshot kalau gagal.</div>'+
+ '<div class="row"><button class="btn primary" id="rootTestBtn">Tes akses root</button></div><pre id="rootTestOut" class="hide"></pre></div>'+
+ secHead('REMOTE ACCESS')+'<div class="card"><b>SSH keys</b><div id="sshKeys" class="sub">Memuat…</div></div>'+
+ secHead('WEB SERVER')+'<div class="card"><div class="sub">nginx · Installed with the stack. Listens on port 8080.<br>Caddy · install dari Services → Runtimes, switch web server dari aplikasi.</div></div>'+
+ secHead('UPDATES')+'<div class="card"><div class="sub">Panel web v1.3.0 · update panel dari kartu Update di atas. Update APK dari aplikasi (GitHub release + installer sistem).</div></div>'+
+ secHead('ABOUT')+'<div class="card"><div class="sub">AndroidVPS Panel web v1.3.0 — rombak menyamai APK. Debian runs under proot. Fitur Android murni (battery exemption, foreground service, wake/Wi-Fi lock, install Debian/APK) tetap di aplikasi.</div></div>';
+ main.appendChild(extra);
+ const btn=$('rootTestBtn');
+ if(btn)btn.onclick=async function(){spinBtn(btn,true);const d=await post('/api/settings/root-test',{});
+  spinBtn(btn,false);const out=$('rootTestOut');out.classList.remove('hide');
+  out.textContent=JSON.stringify(d,null,2).slice(0,4000)};
+ try{const d=await api('/api/settings/ssh/keys');const box=$('sshKeys');if(box)
+  box.innerHTML=d.keys.length?d.keys.map(function(k,i){
+   return '<div class="row"><span class="mono" style="flex:1">'+esc(k.type)+' '+esc(k.preview)+' '+esc(k.comment)+'</span>'+
+   '<button class="btn sm danger" onclick="sshKeyDel('+i+')">Delete</button></div>'}).join('')
+   :'Belum ada public key. Tambah dari kartu SSH di atas.'}catch(e){}
+};
+async function sshKeyDel(i){
+ if(!confirm('Hapus SSH key ini?'))return;
+ const d=await post('/api/settings/ssh/keys/delete',{index:i});
+ toast(d.error||'Key dihapus',!!d.error);vSettings();
+}
+/* Databases detail tombol */
+const _svcDatabases13=svcDatabases;
+svcDatabases=async function(){
+ await _svcDatabases13();
+ document.querySelectorAll('#svcBody .card').forEach(function(){});
+};
+async function dbDetail(engine,name){
+ const d=await api('/api/databases/detail?engine='+engine+'&name='+encodeURIComponent(name));
+ if(d.error){toast(d.error,true);return}
+ modal('<h3 style="margin:0 0 10px">'+esc(name)+'</h3><div class="sub muted">'+esc(engine)+' · size '+esc(d.sizeMB||'—')+'</div>'+
+  (d.tables.length?'<table><tr><th>Table</th><th>Size</th></tr>'+d.tables.map(function(t){
+   return '<tr><td class="mono">'+esc(t.name)+'</td><td>'+esc(t.sizeKB)+'</td></tr>'}).join('')+'</table>'
+   :'<div class="empty">No tables yet.</div>')+
+  '<div class="row" style="margin-bottom:0"><button class="btn" onclick="closeModal()">Close</button></div>');
+}
+
 api('/api/stats').then(s=>{$('sideStat').textContent='Server jalan';$('sideHost').textContent=s.hostname+' · '+s.platform}).catch(()=>{});
 try{renderNav();go((location.hash||'#dash').slice(1) in {dash:1,services:1,projects:1,files:1,term:1,tunnel:1,settings:1}?(location.hash||'#dash').slice(1):'dash')}catch(err){console.error(err);$('main').innerHTML='<div class="card"><div class="lbl">Panel gagal start</div><div class="sub mono">'+esc(err&&err.message||err)+'</div><div class="row"><button class="btn primary" onclick="location.reload()">Refresh panel</button></div></div>'}
-setInterval(()=>{if(view==='dash')dash()},15000);
+setInterval(()=>{if(view==='dash'&&!document.hidden)dash13()},30000);
 </script></body></html>`;
 
 const server = http.createServer(async (req, res) => {
@@ -2082,7 +2723,7 @@ const server = http.createServer(async (req, res) => {
       }
       return items;
     }
-    if (p === '/api/services') return json(res, 200, { items: await svcList() });
+    if (p === '/api/services') return json(res, 200, { items: await svcList2() });
     if (p === '/api/service/action' && req.method === 'POST') {
       const d = await readJson(req);
       const def = SVC_DEFS.find(x => x.id === d.id);
@@ -2177,10 +2818,9 @@ const server = http.createServer(async (req, res) => {
     }
     /* ----- v1.2 routes ----- */
     if (p === '/api/summary') {
-      const [svcs, projs] = await Promise.all([svcList(), projectList(true)]);
+      const [svcs, projs] = await Promise.all([svcList2(), projectList(false)]);
       const tun = await run('ps aux 2>/dev/null | grep [c]loudflared');
-      let panelLog = '';
-      try { panelLog = redactSecrets(await tailFile(path.join(PANEL_DIR, 'panel.log'), 20)); } catch (e) {}
+      const panelLog = panelLogSinceStart(20).log;
       return json(res, 200, {
         servicesUp: svcs.filter(s => s.up).length, servicesTotal: svcs.length,
         servicesDown: svcs.filter(s => s.installed && !s.up).map(s => s.name),
@@ -2192,7 +2832,7 @@ const server = http.createServer(async (req, res) => {
         panelLog
       });
     }
-    if (p === '/api/databases') return json(res, 200, await databasesInfo());
+    if (p === '/api/databases') return json(res, 200, await cached('databases', 15000, databasesInfo));
     if (p === '/api/databases/create' && req.method === 'POST') {
       const d = await readJson(req);
       const name = String(d.name || ''), engine = d.engine;
@@ -2280,7 +2920,7 @@ const server = http.createServer(async (req, res) => {
       try { return json(res, 200, { content: await tailFile(path.join(PANEL_DIR, 'logs', 'jobs', id + '.log'), 80) }); }
       catch (e) { return json(res, 200, { content: '(belum ada log)' }); }
     }
-    if (p === '/api/runtimes') return json(res, 200, { items: await runtimesInfo() });
+    if (p === '/api/runtimes') return json(res, 200, { items: await cached('runtimes', 600000, runtimesInfo) });
 
     if (p === '/api/projects/list') return json(res, 200, { items: await projectList(true),
       nextPort: nextFreePort(loadManifest()) });
@@ -2627,9 +3267,8 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true });
     }
     if (p === '/api/tunnel/full') {
-      const st = await tunnelStatus();
-      return json(res, 200, Object.assign(st, { routes: readJsonFile(tunnelRoutesFile(), []),
-        localRoutes: tunnelRoutes() }));
+      const tf = await tunnelFull();
+      return json(res, 200, Object.assign({}, tf.managed, tf));
     }
     if (p === '/api/tunnel/token' && req.method === 'POST') {
       const d = await readJson(req);
@@ -2709,20 +3348,190 @@ const server = http.createServer(async (req, res) => {
       const d = await readJson(req);
       const flag = path.join(PANEL_DIR, '.root-mode');
       if (d.on) fs.writeFileSync(flag, 'on\n', { mode: 0o600 }); else { try { fs.unlinkSync(flag); } catch (e) {} }
-      return json(res, 200, { ok: true, on: rootModeOn(), suDetected: !!androidSu() });
+      suCache = { at: 0, data: null }; phoneCache = { at: 0, data: null };
+      const kaPid = keepalivePid();
+      if (kaPid) { try { process.kill(kaPid, 'SIGTERM'); } catch (e) {}
+        setTimeout(() => { try { const c = spawn('/bin/bash', [path.join(PANEL_DIR, 'keepalive.sh')],
+          { detached: true, stdio: 'ignore', env: Object.assign({}, process.env, { PANEL_DIR, PANEL_PORT: String(PORT) }) }); c.unref(); } catch (e) {} }, 700); }
+      return json(res, 200, { ok: true, on: rootModeOn(), suDetected: !!androidSu(), keepaliveRestarted: !!kaPid });
     }
+    /* ----- v1.3.0 routes ----- */
+    if (p === '/api/server/action' && req.method === 'POST') {
+      const d = await readJson(req); const out = [];
+      const projs = loadManifest();
+      if (d.action === 'start') {
+        out.push('nginx: ' + ((await svcAction2('nginx', 'start')).output || 'OK'));
+        for (const pr of projs.filter(x => x.enabled)) { const r = await startProject(pr); out.push(pr.name + ': ' + (r.error || 'started')); }
+        if (fs.existsSync(tunnelTokenFile())) { const r = startTunnel(); out.push('tunnel: ' + (r.error || 'started')); }
+      } else if (d.action === 'stop') {
+        for (const pr of projs) { stopProject(pr); out.push(pr.name + ': stopped'); }
+        stopTunnel(); out.push('tunnel: stopped (panel tetap jalan)');
+      } else return json(res, 400, { error: 'aksi tidak dikenal' });
+      _cache.delete('services');
+      return json(res, 200, { ok: true, output: out.join('\n') });
+    }
+    if (p === '/api/services/list') return json(res, 200, { items: await svcList2() });
+    if (p === '/api/service/detail') {
+      const def = SVC2.find(x => x.id === u.searchParams.get('id'));
+      if (!def) return json(res, 404, { error: 'service tidak dikenal' });
+      const item = (await svcList2()).find(x => x.id === def.id);
+      let log = '';
+      const logFile = def.id === 'tunnel' ? tunnelLogFile() : def.id === 'panel' ? path.join(PANEL_DIR, 'panel.log')
+        : def.logFiles.find(f => fs.existsSync(f));
+      if (logFile) { try { log = def.id === 'panel' ? panelLogSinceStart(60).log : redactSecrets(await tailFile(logFile, 60)); } catch (e) {} }
+      const configs = def.configFiles.filter(f => fs.existsSync(f));
+      if (def.id === 'php-fpm') { try { for (const v of fs.readdirSync('/etc/php')) { const f = '/etc/php/' + v + '/fpm/php.ini'; if (fs.existsSync(f)) configs.push(f); } } catch (e) {} }
+      return json(res, 200, { item, log: log || 'No output yet.', logFile: logFile || null, configs,
+        supervisor: def.id === 'supervisord' ? supervisorPrograms() : undefined });
+    }
+    if (p === '/api/service/action2' && req.method === 'POST') {
+      const d = await readJson(req);
+      if (!['start', 'stop', 'restart'].includes(d.action)) return json(res, 400, { error: 'aksi tidak dikenal' });
+      return json(res, 200, await svcAction2(d.id, d.action));
+    }
+    if (p === '/api/service/config' && req.method === 'GET') {
+      const file = normPath(u.searchParams.get('path'));
+      const allowed = SVC2.flatMap(x => x.configFiles).concat(['/etc/php']);
+      if (!allowed.some(a => file === a || file.startsWith(a + '/'))) return json(res, 403, { error: 'file config tidak di allowlist' });
+      try { return json(res, 200, { path: file, content: fs.readFileSync(file, 'utf8').slice(0, MAX_EDIT) }); }
+      catch (e) { return json(res, 404, { error: e.message }); }
+    }
+    if (p === '/api/service/config' && req.method === 'POST') {
+      const d = await readJson(req); const file = normPath(d.path);
+      const allowed = SVC2.flatMap(x => x.configFiles).concat(['/etc/php']);
+      if (!allowed.some(a => file === a || file.startsWith(a + '/'))) return json(res, 403, { error: 'file config tidak di allowlist' });
+      try { fs.copyFileSync(file, file + '.bak-panel'); } catch (e) {}
+      fs.writeFileSync(file, String(d.content || ''));
+      let note = 'tersimpan, backup .bak-panel dibuat';
+      if (file.includes('nginx')) { const r = await run('nginx -t 2>&1', { timeout: 15000, shell: '/bin/bash' }); note += '; nginx -t: ' + r.out.trim().slice(0, 300); }
+      if (file.includes('Caddyfile')) { const r = await run('caddy validate --config /etc/caddy/Caddyfile 2>&1', { timeout: 15000, shell: '/bin/bash' }); note += '; caddy validate: ' + r.out.trim().slice(0, 300); }
+      return json(res, 200, { ok: true, note });
+    }
+    if (p === '/api/projects/detail') {
+      const id = u.searchParams.get('id');
+      const items = await projectList(false);
+      const pr = items.find(x => x.id === id || x.slug === id);
+      if (!pr) return json(res, 404, { error: 'project tidak ditemukan' });
+      let log = '';
+      try { log = await tailFile(projLogFile(pr.slug), 80); } catch (e) {
+        try { log = await tailFile('/root/.avps/logs/' + pr.slug + '.log', 80); } catch (e2) {} }
+      let git = null;
+      if (fs.existsSync(path.join(pr.path, '.git'))) {
+        const r = await run('git -C ' + shQ(pr.path) + ' status --porcelain=v1 -b 2>&1 | head -20; git -C ' + shQ(pr.path) + ' log -1 --oneline 2>&1', { timeout: 15000, shell: '/bin/bash' });
+        git = r.out.trim();
+      }
+      const routes = readJsonFile(tunnelRoutesFile(), []).filter(r => r.port === pr.port);
+      return json(res, 200, { project: pr, log: log || 'No output yet.', env: readEnvFile(pr.path),
+        envExists: fs.existsSync(path.join(pr.path, '.env')), git, routes,
+        disk: cachePeek('du:' + pr.slug) });
+    }
+    if (p === '/api/projects/env' && req.method === 'POST') {
+      const d = await readJson(req);
+      const pr = loadManifest().find(x => x.id === d.id);
+      if (!pr) return json(res, 404, { error: 'project panel tidak ditemukan (adopt dulu)' });
+      const lines = [];
+      for (const [k, v] of Object.entries(d.env || {})) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return json(res, 400, { error: 'nama env tidak valid: ' + k });
+        lines.push(k + '=' + String(v).replace(/\n/g, ' '));
+      }
+      const file = path.join(pr.path, '.env');
+      try { fs.copyFileSync(file, file + '.bak-panel'); } catch (e) {}
+      fs.writeFileSync(file, lines.join('\n') + '\n', { mode: 0o600 });
+      return json(res, 200, { ok: true, note: '.env tersimpan (0600), restart project supaya berlaku' });
+    }
+    if (p === '/api/projects/git' && req.method === 'POST') {
+      const d = await readJson(req);
+      const pr = loadManifest().find(x => x.id === d.id) || (await projectList(false)).find(x => x.id === d.id);
+      if (!pr) return json(res, 404, { error: 'project tidak ditemukan' });
+      if (!fs.existsSync(path.join(pr.path, '.git'))) return json(res, 400, { error: 'bukan repo git' });
+      const cmd = d.action === 'pull' ? 'git -C ' + shQ(pr.path) + ' pull --ff-only 2>&1'
+        : 'git -C ' + shQ(pr.path) + ' status -b --porcelain 2>&1 | head -40; git -C ' + shQ(pr.path) + ' log -3 --oneline 2>&1';
+      const r = await run(cmd, { timeout: 120000, shell: '/bin/bash' });
+      return json(res, 200, { ok: !r.err, output: r.out.trim().slice(0, 4000) });
+    }
+    if (p === '/api/projects/domain' && req.method === 'POST') {
+      const d = await readJson(req);
+      const list = loadManifest(); const pr = list.find(x => x.id === d.id);
+      if (!pr) return json(res, 404, { error: 'project panel tidak ditemukan (adopt dulu)' });
+      const host = String(d.hostname || '').trim().toLowerCase();
+      if (host && !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(host)) return json(res, 400, { error: 'hostname tidak valid' });
+      pr.domain = host; saveManifest(list);
+      let routes = readJsonFile(tunnelRoutesFile(), []).filter(r => r.port !== pr.port);
+      if (host) routes.push({ hostname: host, port: pr.port, service: 'http://127.0.0.1:' + pr.port, project: pr.slug });
+      writeJsonFile(tunnelRoutesFile(), routes);
+      return json(res, 200, { ok: true, note: host ? 'domain tersimpan + route lokal ' + host + ' → ' + pr.port + '. Route publik tetap Apply di Cloudflare/aplikasi.' : 'domain dihapus' });
+    }
+    if (p === '/api/databases/detail') {
+      const engine = u.searchParams.get('engine'), name = u.searchParams.get('name') || '';
+      if (!DB_NAME_RE.test(name)) return json(res, 400, { error: 'nama database tidak valid' });
+      if (engine === 'mariadb') {
+        const t = await mariaQuery("SELECT table_name, ROUND((data_length+index_length)/1024) FROM information_schema.tables WHERE table_schema='" + name + "' ORDER BY table_name;");
+        const s = await mariaQuery("SELECT ROUND(SUM(data_length+index_length)/1024/1024,2) FROM information_schema.tables WHERE table_schema='" + name + "';");
+        return json(res, 200, { engine, name, sizeMB: s.out.trim(), tables: t.out.split('\n').filter(Boolean).map(l => { const a = l.split('\t'); return { name: a[0], sizeKB: a[1] || '' }; }) });
+      }
+      const t = await pgQuery("SELECT tablename, pg_size_pretty(pg_total_relation_size(quote_ident(tablename))) FROM pg_tables WHERE schemaname='public';");
+      const s = await pgQuery("SELECT pg_size_pretty(pg_database_size('" + name + "'));");
+      return json(res, 200, { engine, name, sizeMB: s.out.trim(), tables: t.out.split('\n').filter(Boolean).map(l => { const a = l.split('|'); return { name: a[0], sizeKB: a[1] || '' }; }) });
+    }
+    if (p === '/api/runtimes/catalog') {
+      const items = await cached('runtimes', 600000, runtimesInfo);
+      const jobs = [...RUNTIME_JOBS.values()].map(j => ({ label: j.label, running: j.running, exitCode: j.exitCode ?? null }));
+      return json(res, 200, { items, jobs,
+        catalog: [
+          { id: 'php', label: 'PHP', versions: ['8.1', '8.2', '8.3', '8.4', '8.5', '8.6'], desc: 'Install several PHP versions side by side from the Sury repository. The default one runs PHP-FPM.' },
+          { id: 'node', label: 'Node.js', versions: ['18', '20', '22', '24'], desc: "Node versions come from nvm. The stack's Node 22 at /usr/local/bin/node keeps running the demo app." },
+          { id: 'go', label: 'Go', versions: ['1.22.12', '1.23.6', '1.24.4'], desc: 'Official Go arm64 tarballs, kept in a GVM-style directory.' },
+          { id: 'python', label: 'Python', versions: ['3.10', '3.11', '3.12', '3.13'], desc: 'Optional. Uses uv with python-build-standalone; projects pick their own interpreter.' },
+          { id: 'caddy', label: 'Caddy', versions: ['2.10.0'], desc: 'A second web server. Switch to it in Settings; nginx stays installed.' },
+          { id: 'mariadb', label: 'MariaDB', versions: [''], desc: 'MySQL-compatible database, bound to 127.0.0.1. Experimental under proot.' },
+          { id: 'postgresql', label: 'PostgreSQL', versions: [''], desc: 'Supervised SQL on 127.0.0.1:5432. Credentials are in /root/.avps/postgres.cnf.' },
+          { id: 'openssh', label: 'OpenSSH', versions: [''], desc: 'OpenSSH server for remote shell access. Enable and set the port in Settings.' },
+          { id: 'supervisor', label: 'Supervisor', versions: [''], desc: 'Runs Laravel queue workers and other long-lived commands for projects.' },
+          { id: 'cron', label: 'Cron', versions: [''], desc: 'Scheduled jobs inside Debian.' },
+        ] });
+    }
+    if (p === '/api/runtimes/action' && req.method === 'POST') {
+      const d = await readJson(req);
+      if (!['install', 'uninstall', 'default'].includes(d.action)) return json(res, 400, { error: 'aksi tidak dikenal' });
+      if (d.action === 'uninstall' && d.confirm !== 'HAPUS') return json(res, 400, { error: 'ketik HAPUS untuk uninstall' });
+      return json(res, 200, startRuntimeJob(String(d.id || ''), String(d.version || ''), d.action));
+    }
+    if (p === '/api/runtimes/log') {
+      const id = (u.searchParams.get('id') || '').replace(/[^a-z]/g, '');
+      let log = '';
+      try { log = await tailFile(path.join(PANEL_DIR, 'logs', 'runtime-' + id + '.log'), 80); } catch (e) {}
+      const jobs = [...RUNTIME_JOBS.values()].filter(j => j.id === id)
+        .map(j => ({ label: j.label, running: j.running, exitCode: j.exitCode ?? null }));
+      return json(res, 200, { log: log || 'No output yet.', jobs });
+    }
+    if (p === '/api/settings/root-test' && req.method === 'POST') return json(res, 200, await rootTest());
+    if (p === '/api/settings/ssh/keys' && req.method === 'GET') {
+      const file = '/root/.ssh/authorized_keys'; const keys = [];
+      try { for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+        const t = line.trim(); if (!t || t.startsWith('#')) continue;
+        const parts = t.split(/\s+/);
+        keys.push({ type: parts[0], comment: parts.slice(2).join(' '), preview: (parts[1] || '').slice(0, 16) + '…' });
+      } } catch (e) {}
+      return json(res, 200, { keys });
+    }
+    if (p === '/api/settings/ssh/keys/delete' && req.method === 'POST') {
+      const d = await readJson(req); const file = '/root/.ssh/authorized_keys';
+      try {
+        const lines = fs.readFileSync(file, 'utf8').split('\n').filter(l => l.trim());
+        const kept = lines.filter((l, i) => i !== d.index);
+        fs.copyFileSync(file, file + '.bak-panel');
+        fs.writeFileSync(file, kept.join('\n') + (kept.length ? '\n' : ''), { mode: 0o600 });
+        return json(res, 200, { ok: true, keys: kept.length });
+      } catch (e) { return json(res, 400, { error: e.message }); }
+    }
+    if (p === '/api/activity') return json(res, 200, panelLogSinceStart(30));
     if (p === '/api/events') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache',
         Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
       sseClients.add(res);
-      let alive = true;
-      const sendStats = async () => { if (alive) sseSend(res, 'stats', await liveStats().catch(() => ({}))); };
-      const sendStatus = async () => { if (alive) sseSend(res, 'status', await liveStatus().catch(() => ({}))); };
-      sendStats(); sendStatus();
-      const i1 = setInterval(sendStats, 2000);
-      const i2 = setInterval(sendStatus, 5000);
-      const i3 = setInterval(() => { if (alive) { try { res.write(': heartbeat\n\n'); } catch (e) {} } }, 15000);
-      req.on('close', () => { alive = false; clearInterval(i1); clearInterval(i2); clearInterval(i3); sseClients.delete(res); });
+      liveStats().then(d => sseSend(res, 'stats', d)).catch(() => {});
+      try { sseSend(res, 'status', await liveStatus()); } catch (e) {}
+      req.on('close', () => { sseClients.delete(res); });
       return;
     }
     return json(res, 404, { error: 'tidak ditemukan' });
@@ -2731,7 +3540,19 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+let _sseTick = 0;
+setInterval(async () => {
+  if (!sseClients.size) return;
+  _sseTick++;
+  try { const d = await liveStats(); for (const c of sseClients) sseSend(c, 'stats', d); } catch (e) {}
+  if (_sseTick % 3 === 0) { try { const d = await liveStatus(); for (const c of sseClients) sseSend(c, 'status', d); } catch (e) {} }
+  if (_sseTick % 3 === 0) for (const c of sseClients) { try { c.write(': heartbeat\n\n'); } catch (e) {} }
+}, 5000);
+server.on('error', e => {
+  console.error('Panel gagal listen port ' + PORT + ': ' + e.code + ' — panel lama mungkin masih jalan. Matikan proses lama (bash ~/panel/stop.sh) lalu install lagi.');
+  process.exit(2);
+});
 server.listen(PORT, '0.0.0.0', () => {
+  console.log('=== panel v' + PANEL_VERSION + ' start ' + new Date().toISOString() + ' port ' + PORT + ' ===');
   console.log('AndroidVPS Panel jalan di http://127.0.0.1:' + PORT);
-  console.log('Token login: ' + TOKEN);
 });

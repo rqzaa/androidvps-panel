@@ -1,19 +1,11 @@
-# AndroidVPS Panel Web v1.2.2
+# AndroidVPS Panel Web v1.3.0
 
-Panel web di dalam Debian HP (aplikasi AndroidVPS), tampilan + fitur
-menyamai aplikasi semaksimal yang bisa dari dalam Debian proot.
-Satu file Node.js nol dependency, ringan untuk HP kentang.
-HP cukup menjalankan aplikasi AndroidVPS; panel diakses dari browser
-PC lewat LAN (`http://IP-HP:8091`) atau Cloudflare Tunnel.
-
-## v1.2.2 — perbaikan bug
-
-- Fix panel kosong setelah login (menu + konten tidak muncul): fungsi
-  `showLog` yang hilang kini didefinisikan; menu navigasi dirender
-  statis di HTML dan error render tampil sebagai pesan, bukan halaman
-  kosong. HTML panel `Cache-Control: no-store`.
-- Fix terminal: `cd folder && perintah` dan `cd folder; perintah`
-  kini benar (argumen cd pertama saja, sisa jalan di folder baru).
+Panel web di dalam Debian HP (aplikasi AndroidVPS), dirombak total
+menyamai APK: label, urutan layar, kartu, pill status, dan segmented
+tab mengikuti aplikasi. Satu file Node.js nol dependency, ringan
+untuk HP kentang. HP cukup menjalankan aplikasi AndroidVPS; panel
+diakses dari browser PC lewat LAN (`http://IP-HP:8091`) atau
+Cloudflare Tunnel.
 
 ## Install / update
 
@@ -22,98 +14,106 @@ git clone https://github.com/rqzaa/androidvps-panel.git && cd androidvps-panel &
 ```
 
 Update: `cd ~/androidvps-panel && git pull && bash install.sh`
-(token panel + token tunnel tetap, keepalive ikut terpasang).
+(token panel + token tunnel tetap). Install mematikan panel lama
+by PID + cek cwd, menunggu port bebas, merotasi log lama, lalu
+memverifikasi versi baru yang menjawab — anti `EADDRINUSE` dan
+anti panel kosong versi lama.
 
-## Fitur
+## Layar (samain APK)
 
-- **Dashboard realtime (SSE)**: load/RAM/swap/disk, ringkasan
-  services/projects/schedules/tunnel, disk per project, log panel,
-  kartu **Status HP** (baterai + ikon level/charging, sinyal/Wi-Fi,
-  IP lokal, throughput naik/turun, ping, suhu CPU). Indikator Live,
-  berhenti saat tab disembunyikan. Animasi halus CSS, hormat
-  `prefers-reduced-motion`.
-- **Services** tab: Services (status + aksi aman), Databases
-  (MariaDB/PostgreSQL: daftar, buat/hapus database+user bila CLI +
-  kredensial lokal aplikasi tersedia), Schedules (cron panel:
-  tambah/edit/pause/run now/log; job aplikasi tampil read-only),
-  Runtimes (deteksi PHP multi, Node, Go, Python, nginx, Caddy,
-  MariaDB, PostgreSQL, OpenSSH, Supervisor, dll).
-- **Projects CRUD**: buat Static/PHP/Node/Python/Go/Worker (folder +
-  starter + port bebas otomatis, opsional git clone), edit, hapus
-  (konfirmasi ketik nama), start/stop/restart, log, health check,
-  disk usage, vhost nginx, manifest export/import, adopsi project
-  terdeteksi dari folder aplikasi.
-- **File**: manager, edit, upload/download, cari file, properti,
-  chmod, kompres/ekstrak tar.gz/zip (anti path traversal).
-- **Terminal**: gaya aplikasi, ANSI berwarna, riwayat, salin output.
-- **Tunnel**: simpan/ganti/hapus **token connector** Cloudflare
-  (file 0600, tidak pernah ditampilkan lagi, tidak masuk backup/log),
-  install cloudflared resmi dari GitHub, start/stop/restart/log,
-  daftar route hostname→port lokal + tes route.
-- **Settings**: ganti token, backup/restore panel (token dikecualikan),
-  log + diagnostik (token disensor), cek + tombol update, SSH info +
-  tambah public key, toggle **keepalive**, toggle **mode root**.
+- **Home**: header `Server running/stopped`, panel **System**
+  (CPU %, RAM, Storage, Network rate, sparkline), tombol
+  **Start/Stop server**, URL LAN, **SERVICES** + Manage, kartu
+  Cloudflare Tunnel, **Status HP** (baterai, sinyal, Wi-Fi,
+  throughput, ping, suhu), **ACTIVITY** (log sejak panel start,
+  bukan error lama). Realtime SSE satu ticker bersama (5 detik),
+  berhenti saat tab disembunyikan.
+- **Services** segmented `Processes | Runtimes | Databases |
+  Schedules` seperti APK.
+  - *Processes*: kartu per service (nginx/Caddy/PHP-FPM/Node/
+    MariaDB/PostgreSQL/Supervisor/Cron/OpenSSH/Tunnel/Panel),
+    pill Running/Stopped, Start/Stop/Restart, **Logs/Detail**
+    (log per service + **config editor** allowlist dengan backup).
+  - *Runtimes*: katalog APK (PHP 8.1–8.6, Node 18–24, Go,
+    Python, Caddy, MariaDB, PostgreSQL, OpenSSH, Supervisor,
+    Cron) — **Install / Remove / Set default** dari panel dengan
+    perintah yang sama seperti APK, log streaming, konfirmasi.
+  - *Databases*: MariaDB/PostgreSQL daftar + buat/drop
+    database+user, **Detail** (tabel + ukuran).
+  - *Schedules*: cron CRUD penuh (preset APK), pause/resume,
+    Run now, log; job aplikasi read-only.
+- **Projects**: kartu seperti APK (runtime · mode · port, path,
+  command, health `Healthy · HTTP …`, disk), **New/Edit/Remove**,
+  Start/Stop/Restart, **Detail** tab Overview/Logs (realtime)/
+  **Env editor (.env)**/**Domain-route**/Settings, **Git pull/
+  status**, Terminal/Files shortcut, manifest export/import.
+- **File** (tambahan panel, APK tidak punya): manager, edit,
+  upload/download, cari, chmod, kompres/ekstrak anti-traversal.
+- **Terminal**: gaya APK, ANSI berwarna, riwayat, extra keys.
+  Command runner, bukan PTY (nano/top pakai terminal APK/SSH).
+- **Tunnel**: panel **Connector token** (save/ganti/hapus, 0600,
+  tidak pernah ditampilkan), **Connector** (status, koneksi,
+  Start/Stop/Restart, install cloudflared, log), **PUBLIC
+  ROUTES** lokal CRUD + Test, **ROUTE LOG**. Apply route ke
+  Cloudflare butuh API token — dari aplikasi/dashboard; panel
+  tidak menyimpan API token.
+- **Settings**: section APK `DEVICE / SERVER / PROJECTS /
+  BACKUPS / REMOTE ACCESS / WEB SERVER / UPDATES / ABOUT` +
+  panel: ganti token, backup/restore, log/diagnostik, update,
+  SSH keys (list/tambah/hapus), keepalive, **mode root** +
+  **Tes akses root**.
 
-## Anti-stop saat layar lock (wajib dibaca)
+## Baterai/sinyal root
 
-Script `keepalive.sh` di Debian cek panel + cloudflared + nginx tiap
-30 detik dan restart yang mati. **Script tidak bisa melawan Android**
-yang membunuh aplikasi/proot saat lock. Wajib di HP:
+HP root + custom ROM: aktifkan **Mode root** di Settings, lalu
+**Tes akses root** — panel mencari `su` di semua lokasi umum
+(Magisk/KernelSU/APatch/system), tes grant `uid=0`, membaca
+`dumpsys battery` + telephony (dBm/operator/tipe jaringan) +
+Wi-Fi (SSID/RSSI), cache 30 detik, prompt Magisk Allow sekali.
+Catatan jujur: di proot, `/system` Android sering tidak ter-bind
+ke Debian — kalau tes bilang su tidak ditemukan, baterai/sinyal
+memang tidak bisa dibaca dari panel walau HP root; fallback
+sysfs tetap dicoba dan panel menampilkan apa adanya.
 
-1. Aplikasi AndroidVPS → **Settings → Battery optimization →
-   Request exemption** (Unrestricted).
-2. Matikan battery saver vendor (Xiaomi/Samsung/Oppo/Vivo),
-   izinkan autostart/background.
-3. Colok charger. Foreground service + wake lock + Wi-Fi lock
-   bawaan aplikasi aktif otomatis saat server start.
+## Anti-stop saat layar lock
 
-HP root (opsional): aktifkan **Mode root** di Settings panel
-(default mati). Bila su terdeteksi, keepalive menjalankan perintah
-tercatat di log: `stay_on_while_plugged_in`, whitelist doze untuk
-`com.karuhundeveloper.androidvps`, `RUN_IN_BACKGROUND allow`,
-`svc wifi enable`. Prompt Magisk bisa muncul sekali: Allow + ingat.
-DenyList tidak perlu. Alternatif tanpa root: Developer options →
-Stay awake while charging.
-
-Baterai/sinyal dibaca dari sysfs, atau via `su dumpsys` bila HP root
-dan su terjangkau dari Debian (cache 10 detik). Bila proot memblokir,
-panel jujur menampilkan "tidak terbaca dari Debian".
+`keepalive.sh` cek panel + cloudflared + nginx tiap 30 detik,
+restart yang mati. **Tidak bisa melawan Android** yang membunuh
+aplikasi saat lock. Wajib: aplikasi → **Settings → Battery
+optimization → Request exemption**, battery saver mati, charger
+colok. Mode root opsional menjalankan perintah tercatat di log
+(stay awake, whitelist doze, RUN_IN_BACKGROUND, svc wifi).
 
 ## Sync dengan aplikasi
 
-Manifest project aplikasi disimpan di storage Android (di luar
-Debian), jadi panel memakai manifest sendiri `~/panel/projects.json`
-dan membaca folder bersama (`/root/projects`, `/mnt/projects`,
-`/var/www`, `~/.avps`, supervisor conf) secara realtime: perubahan
-di aplikasi yang menyentuh filesystem Debian langsung muncul di web.
-Ini sync satu arah dari filesystem bersama, bukan kontrol langsung
-aplikasi Android.
+State APK (manifest project, jadwal, token) ada di storage
+Android di luar Debian — tidak terbaca panel. Sync lewat
+filesystem bersama: folder projects, `~/.avps`, supervisor conf,
+cron `avps-*`, vhost, config tunnel dibaca realtime; manifest
+panel dicerminkan ke `/root/.avps/panel-projects.json`. Perubahan
+yang menyentuh filesystem Debian muncul dua arah; kontrol
+Android murni tetap di aplikasi.
 
-## Paritas fitur aplikasi vs panel
+## Paritas per layar APK vs panel
 
-| Fitur aplikasi AndroidVPS | Panel web |
-|---|---|
-| Dashboard monitoring + Network | Ada (+ Status HP, realtime SSE) |
-| Services status/start/stop | Sebagian (aksi aman saja) |
-| Databases MariaDB/PostgreSQL | Ada (bila CLI+kredensial lokal ada) |
-| Schedules cron | Ada (job panel; job aplikasi read-only) |
-| Runtimes deteksi versi | Ada |
-| Install runtime/stack/Debian | Di aplikasi |
-| Projects CRUD + start/stop/log/health | Ada (manifest panel sendiri) |
-| File manager | Ada (+ cari/chmod/kompres) |
-| Terminal | Ada (ANSI, riwayat) |
-| Cloudflare Tunnel token + start/stop | Ada |
-| Route publik via API token Cloudflare | Di aplikasi / dashboard Cloudflare |
-| Backup/restore project | Sebagian (backup panel+manifest) |
-| Manifest export/import | Ada (format panel) |
-| SSH server info + public key | Sebagian (install/port/password di aplikasi) |
-| Battery optimization / phantom killer | Di aplikasi (panduan di Settings panel) |
-| Foreground service, wake/Wi-Fi lock | Di aplikasi (otomatis saat server start) |
-| MCP server, update aplikasi, hapus Debian | Di aplikasi |
+| Layar APK | Panel v1.3.0 | Masih di aplikasi |
+|---|---|---|
+| Home | Ada: System, Start/Stop, Services, Tunnel, Activity + Status HP | Install Debian/stack |
+| Services · Processes | Ada: start/stop/restart, log, config editor | Supervisor backoff APK |
+| Services · Runtimes | Ada: install/remove/set default + log | — |
+| Services · Databases | Ada: MariaDB+PostgreSQL, detail tabel/ukuran | Bootstrap kredensial admin |
+| Services · Schedules | Ada: CRUD, run now, log | Edit job APK (read-only) |
+| Projects | Ada: CRUD, detail, env, domain, git, log realtime | Shared storage izin, PM2 ecosystem |
+| Files | Ada (APK tidak punya) | — |
+| Terminal | Sebagian: command runner ANSI | PTY penuh (nano/top) |
+| Tunnel | Ada: token, connector, route lokal, test, log | Apply route via API token CF |
+| Settings | Ada: SSH keys, backup, update panel, root test | Battery exemption, phantom, MCP, web-server switch, update APK, hapus Debian |
 
 ## Keamanan
 
-Semua route wajib login token. Token panel + token tunnel disimpan
-0600, tidak ditampilkan, disensor dari log/diagnostik, dikecualikan
-dari backup. Aksi destruktif wajib konfirmasi; hapus folder/database
-konfirmasi ketik nama. Jangan bagikan token ke siapa pun.
+Semua route wajib login token. Token panel + token tunnel 0600,
+tidak ditampilkan, disensor dari log/diagnostik, dikecualikan
+dari backup. Aksi destruktif wajib konfirmasi; uninstall runtime
+ketik `HAPUS`; drop database/hapus folder ketik nama. Config
+editor hanya file allowlist + backup `.bak-panel`. Jangan
+bagikan token ke siapa pun.

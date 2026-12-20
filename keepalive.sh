@@ -44,7 +44,7 @@ pid_alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
 # dicatat di log, tidak ada perubahan diam-diam.
 if [ -f "$PANEL_DIR/.root-mode" ]; then
   SU=""
-  for c in /system/bin/su /system/xbin/su /data/adb/magisk/su /sbin/su; do
+  for c in /system/bin/su /system/xbin/su /system_ext/bin/su /product/bin/su /sbin/su /debug_ramdisk/su /data/adb/magisk/su /data/adb/ksu/bin/su /data/adb/ap/bin/su; do
     [ -x "$c" ] && { SU="$c"; break; }
   done
   if [ -n "$SU" ]; then
