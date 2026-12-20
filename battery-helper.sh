@@ -1,6 +1,9 @@
 #!/system/bin/sh
 # battery-helper.sh — anti-lock + jembatan baterai/sinyal Android -> panel
-# web AndroidVPS. v1.4.5: layar mati/lock tidak lagi membunuh server.
+# web AndroidVPS. v1.4.6: Status HP battery/signal terbaca lagi.
+# Helper menulis battery.json ke SEMUA folder bersama writable (nsenter
+# namespace init bisa mengubah arti /sdcard), battery fallback sysfs
+# power_supply, signal fallback cmd phone/getprop.
 #
 # Kenapa perlu: panel jalan di dalam Debian proot; /system Android tidak
 # ter-bind ke proot, jadi panel tidak bisa menyentuh Android walau HP root
@@ -141,13 +144,28 @@ LAST_CMD_JSON="null"
 LAST_ERRORS_JSON="[]"
 ERR_ITEMS=""
 
-# Folder bersama: /sdcard biasanya terbaca panel. Kalau gagal tulis,
-# coba storage emulated, terakhir folder home.
+# Folder bersama v1.4.6: tulis ke SEMUA kandidat writable, bukan satu.
+# Nsenter ke namespace init mengubah mount /sdcard (FUSE emulated bisa
+# beda dari namespace Termux/proot panel), jadi satu path saja bisa
+# nyangkut di namespace yang tidak dilihat panel. Kandidat: sdcard,
+# storage emulated/self/runtime, data media, data local tmp, shared
+# projects tersembunyi, Termux storage, home.
+OUT_DIRS=""
 pick_out() {
-  for d in "$(dirname "$OUT")" /sdcard/AndroidVPS /storage/emulated/0/AndroidVPS "$HOME/AndroidVPS"; do
-    mkdir -p "$d" 2>/dev/null && [ -w "$d" ] && { OUT="$d/battery.json"; return 0; }
+  for d in "$(dirname "$OUT")" /sdcard/AndroidVPS /storage/emulated/0/AndroidVPS \
+           /storage/self/primary/AndroidVPS /mnt/runtime/default/emulated/0/AndroidVPS \
+           /mnt/sdcard/AndroidVPS /data/media/0/AndroidVPS /data/local/tmp/AndroidVPS \
+           /mnt/projects/.androidvps "$HOME/storage/shared/AndroidVPS" "$HOME/AndroidVPS"; do
+    case " $OUT_DIRS " in *" $d "*) continue ;; esac
+    if mkdir -p "$d" 2>/dev/null && [ -w "$d" ]; then
+      OUT_DIRS="${OUT_DIRS:+$OUT_DIRS }$d"
+    fi
   done
-  OUT="$HOME/battery.json"
+  if [ -n "$OUT_DIRS" ]; then
+    OUT="$(printf '%s' "$OUT_DIRS" | cut -d' ' -f1)/battery.json"
+  else
+    OUT="$HOME/battery.json"; OUT_DIRS="$HOME"
+  fi
 }
 pick_out
 OUT_DIR="$(dirname "$OUT")"
@@ -371,8 +389,13 @@ memory_json() {
 # Perintah allowlist dari panel: panel-command.json {"id":"...","action":"..."}
 # Hanya drop-caches + reset-swap. File dihapus setelah dijalankan.
 run_panel_command() {
-  CMD_FILE="${CMD_FILE:-$OUT_DIR/panel-command.json}"
-  [ -f "$CMD_FILE" ] || return 0
+  CMD_FILE="${CMD_FILE:-}"
+  if [ -z "$CMD_FILE" ]; then
+    for d in $OUT_DIRS; do
+      [ -f "$d/panel-command.json" ] && { CMD_FILE="$d/panel-command.json"; break; }
+    done
+  fi
+  [ -n "$CMD_FILE" ] && [ -f "$CMD_FILE" ] || return 0
   RAW="$(cat "$CMD_FILE" 2>/dev/null)"
   rm -f "$CMD_FILE" 2>/dev/null
   CID="$(printf '%s' "$RAW" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
@@ -426,7 +449,15 @@ run_panel_command() {
 
 collect() {
   BATT="$($DUMPSYS battery 2>/dev/null)"
-  TEL="$($DUMPSYS telephony.registry 2>/dev/null | grep -iE 'signal|operator|rsrp|asu' | head -60)"
+  TEL="$($DUMPSYS telephony.registry 2>/dev/null | grep -iE 'signal|operator|rsrp|asu|mSignalStrength' | head -80)"
+  # Fallback signal: cmd phone + getprop operator (dumpsys telephony
+  # kadang kosong/permission di custom ROM).
+  PHONE="$("$BIN_CMD" phone 2>/dev/null | head -40)"
+  TEL="$TEL
+$PHONE"
+  PROP_OP="$(getprop gsm.operator.alpha 2>/dev/null)"
+  [ -z "$PROP_OP" ] && PROP_OP="$(getprop gsm.sim.operator.alpha 2>/dev/null)"
+  PROP_NET="$(getprop gsm.network.type 2>/dev/null)"
   WIFI="$("$BIN_CMD" wifi status 2>/dev/null | head -20; $DUMPSYS wifi 2>/dev/null | grep -iE 'SSID|RSSI|Link speed' | head -10)"
 
   get() { printf '%s\n' "$BATT" | sed -n "s/^[[:space:]]*$1:[[:space:]]*//p" | head -1; }
@@ -440,6 +471,25 @@ collect() {
     2) HEALTH="Good" ;; 3) HEALTH="Overheat" ;; 4) HEALTH="Dead" ;;
     5) HEALTH="Over voltage" ;; 6) HEALTH="Failure" ;; 7) HEALTH="Cold" ;; *) HEALTH="Unknown" ;;
   esac
+  # Fallback battery sysfs: dumpsys battery bisa kosong walau helper
+  # jalan (app_process/permission), /sys/class/power_supply selalu ada.
+  if [ -z "$LEVEL" ]; then
+    for ps in "${POWER_SUPPLY_DIR:-/sys/class/power_supply}"/battery \
+              "${POWER_SUPPLY_DIR:-/sys/class/power_supply}"/*; do
+      [ -r "$ps/capacity" ] || continue
+      LEVEL="$(cat "$ps/capacity" 2>/dev/null)"
+      [ -n "$LEVEL" ] || continue
+      SYS_STATUS="$(cat "$ps/status" 2>/dev/null)"
+      [ -n "$SYS_STATUS" ] && STATUS="$SYS_STATUS"
+      SYS_TEMP="$(cat "$ps/temp" 2>/dev/null)"
+      [ -z "$TEMP" ] && [ -n "$SYS_TEMP" ] && TEMP="$SYS_TEMP"
+      SYS_VOLT="$(cat "$ps/voltage_now" 2>/dev/null)"
+      [ -z "$VOLT" ] && [ -n "$SYS_VOLT" ] && VOLT="$((SYS_VOLT / 1000))"
+      [ -z "$TECH" ] && TECH="$(cat "$ps/technology" 2>/dev/null)"
+      case "$STATUS" in Charging|Full) PLUGGED="${PLUGGED:-1}" ;; esac
+      break
+    done
+  fi
   TEMPC="null"; [ -n "$TEMP" ] && TEMPC="$(awk -v t="$TEMP" 'BEGIN{printf "%.1f", t/10}')"
   VOLTV="null"; [ -n "$VOLT" ] && VOLTV="$(awk -v v="$VOLT" 'BEGIN{printf "%.2f", v/1000}')"
 
@@ -447,7 +497,9 @@ collect() {
   [ -z "$DBM" ] && DBM="$(printf '%s\n' "$TEL" | sed -n 's/.*[Rr]srp[=:[[:space:]]]*\(-[0-9][0-9]*\).*/\1/p' | head -1)"
   ASU="$(printf '%s\n' "$TEL" | sed -n 's/.*[Aa]su[=:[[:space:]]]*\([0-9][0-9]*\).*/\1/p' | head -1)"
   OPERATOR="$(printf '%s\n' "$TEL" | sed -n 's/.*mOperatorAlphaLong=\([^ ,]*\).*/\1/p' | head -1)"
+  [ -z "$OPERATOR" ] && OPERATOR="$PROP_OP"
   NETTYPE="$(printf '%s\n' "$TEL" | grep -oE 'LTE|NR|5G|WCDMA|HSPA|EDGE|GPRS|CDMA|EVDO' | head -1)"
+  [ -z "$NETTYPE" ] && NETTYPE="$(printf '%s' "$PROP_NET" | tr 'a-z' 'A-Z' | grep -oE 'LTE|NR|5G|WCDMA|HSPA|EDGE|GPRS|CDMA|EVDO' | head -1)"
 
   SSID="$(printf '%s\n' "$WIFI" | sed -n 's/.*SSID:[[:space:]]*"\?\([^",]*\)".*/\1/p' | head -1)"
   [ -z "$SSID" ] && SSID="$(printf '%s\n' "$WIFI" | sed -n 's/.*connected to "\([^"]*\)".*/\1/p' | head -1)"
@@ -456,7 +508,12 @@ collect() {
   LINK="$(printf '%s\n' "$WIFI" | sed -n 's/.*Link speed:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -1)"
 
   TS="$(date +%s)"
-  TMP="$OUT.tmp.$$"
+  TMP="$OUT_DIR/.battery.json.src.$$"
+  WRITTEN_JSON=""; _first=1
+  for d in $OUT_DIRS; do
+    [ "$_first" = 1 ] || WRITTEN_JSON="$WRITTEN_JSON,"
+    _first=0; WRITTEN_JSON="$WRITTEN_JSON\"$d/battery.json\""
+  done
   {
     printf '{"ts":%s,"source":"battery-helper","helperPid":%s,' "$TS" "$$"
     printf '"battery":{"percent":%s,"status":"%s","plugged":%s,"tempC":%s,"voltageV":%s,"health":"%s","technology":"%s"},' \
@@ -469,9 +526,21 @@ collect() {
       "$([ -n "$SSID" ] && printf '"%s"' "$(san "$SSID")" || printf 'null')" \
       "$(num_or_null "$RSSI")" "$(num_or_null "$LINK")"
     printf '"antilock":%s,' "$(antilock_json)"
-    printf '"memory":%s,"lastCommand":%s}' "$(memory_json)" "$LAST_CMD_JSON"
+    printf '"memory":%s,"lastCommand":%s,"writtenPaths":[%s]}' "$(memory_json)" "$LAST_CMD_JSON" "$WRITTEN_JSON"
     printf '\n'
-  } > "$TMP" 2>/dev/null && mv -f "$TMP" "$OUT" 2>/dev/null
+  } > "$TMP" 2>/dev/null || return 1
+  # Atomic per folder: tmp di folder tujuan lalu mv.
+  _ok=0
+  for d in $OUT_DIRS; do
+    _t="$d/.battery.json.tmp.$$"
+    if cp "$TMP" "$_t" 2>/dev/null && mv -f "$_t" "$d/battery.json" 2>/dev/null; then
+      _ok=1
+    else
+      rm -f "$_t" 2>/dev/null
+    fi
+  done
+  rm -f "$TMP" 2>/dev/null
+  [ "$_ok" = 1 ]
 }
 
 diagnose
@@ -479,12 +548,12 @@ apply_antilock
 
 if [ "$1" = "--once" ]; then
   run_panel_command
-  collect && echo "battery-helper: tertulis ke $OUT" && cat "$OUT"
+  collect && echo "battery-helper: tertulis ke semua folder: $OUT_DIRS" && cat "$OUT"
   release_wakelock --once
   exit 0
 fi
 
-echo "battery-helper anti-lock jalan: menulis $OUT tiap ${INTERVAL} detik. Ctrl+C berhenti."
+echo "battery-helper anti-lock jalan: menulis battery.json ke $OUT_DIRS tiap ${INTERVAL} detik. Ctrl+C berhenti."
 echo "Wake lock + whitelist + phantom off diterapkan, layar boleh mati/lock."
 echo "Biarkan Termux tetap hidup (jangan swipe-kill). Status: panel Settings -> Anti-lock."
 while true; do

@@ -8,7 +8,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const net = require('net');
-const PANEL_VERSION = '1.4.5';
+const PANEL_VERSION = '1.4.6';
 const { exec, execFile } = require('child_process');
 
 const PORT = parseInt(process.env.PANEL_PORT || '8091', 10);
@@ -888,7 +888,8 @@ async function phoneStatus() {
     signal: (helper && helper.signal) || (root ? root.signal : null),
     wifi: (helper && helper.wifi) || (root ? root.wifi : null),
     helper: helper ? { path: helper.path, ageSec: helper.ageSec, stale: helper.stale,
-      pid: helper.helperPid } : null,
+      pid: helper.helperPid, writtenPaths: helper.writtenPaths } : null,
+    helperDiag: batteryHelperDiag(),
     antiLock: helper ? helper.antiLock : null,
     memory: (helper && helper.memory) || localMemory(),
     rootMode: rootModeOn(), suDetail: suGrant.detail };
@@ -1039,9 +1040,22 @@ function batteryHelperCandidates() {
     '/mnt/sdcard/AndroidVPS/battery.json', '/storage/self/primary/AndroidVPS/battery.json',
     '/mnt/runtime/default/emulated/0/AndroidVPS/battery.json', '/data/media/0/AndroidVPS/battery.json',
     path.join(os.homedir(), 'storage/shared/AndroidVPS/battery.json'), '/sdcard/battery.json',
-    '/storage/emulated/0/battery.json',
+    '/storage/emulated/0/battery.json', '/data/local/tmp/AndroidVPS/battery.json',
+    '/mnt/projects/.androidvps/battery.json', '/data/local/tmp/battery.json',
     path.join(os.homedir(), 'battery.json'), '/root/battery.json');
   return [...new Set(list)];
+}
+function batteryHelperDiag() {
+  return batteryHelperCandidates().map(f => {
+    try {
+      const st = fs.statSync(f);
+      let ok = false, err = null;
+      try { const d = JSON.parse(fs.readFileSync(f, 'utf8')); ok = !!(d && typeof d === 'object'); }
+      catch (e) { err = 'JSON rusak'; }
+      return { path: f, exists: true, size: st.size,
+        ageSec: Math.max(0, Math.round((Date.now() - st.mtimeMs) / 1000)), ok, err };
+    } catch (e) { return { path: f, exists: false }; }
+  });
 }
 function readBatteryHelper() {
   let best = null;
@@ -1092,7 +1106,8 @@ function readBatteryHelper() {
     afterAvailableKB: num(d.lastCommand.afterAvailableKB),
     ts: num(d.lastCommand.ts) } : null;
   return { path: best.path, ageSec, stale: ageSec > 60, battery, signal, wifi,
-    antiLock: al, memory, lastCommand, helperPid: num(d.helperPid) };
+    antiLock: al, memory, lastCommand, helperPid: num(d.helperPid),
+    writtenPaths: Array.isArray(d.writtenPaths) ? d.writtenPaths.slice(0, 16).map(x => String(x).slice(0, 200)) : [] };
 }
 function sanitizeMemory(m) {
   const num = v => (typeof v === 'number' && isFinite(v)) ? v : null;
@@ -1509,7 +1524,7 @@ button:hover{filter:brightness(1.07)}
 <label for="token">Token panel</label>
 <input id="token" type="password" name="token" placeholder="Token dari terminal HP" autocomplete="current-password" autofocus>
 <button type="submit">Masuk</button><div class="err">__ERR__</div>
-<div class="foot">Panel web v1.4.4<br>Token ada di terminal AndroidVPS:<br><code>cat ~/panel/.panel-token</code></div>
+<div class="foot">Panel web v1.4.6<br>Token ada di terminal AndroidVPS:<br><code>cat ~/panel/.panel-token</code></div>
 </form></body></html>`;
 
 const APP_HTML = `<!doctype html><html lang="id"><head><meta charset="utf-8">
@@ -1810,7 +1825,7 @@ pre{background:var(--ink);border:1px solid var(--line);border-radius:12px;paddin
 </style></head><body>
 <aside>
 <div class="brand"><div class="mark"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></div>
-<div><b>AndroidVPS</b><span>Panel web v1.4.4</span></div></div>
+<div><b>AndroidVPS</b><span>Panel web v1.4.6</span></div></div>
 <nav id="nav"><button data-v="dash" class="on" onclick="go('dash')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg>Home</button><button data-v="services" class="" onclick="go('services')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>Services</button><button data-v="projects" class="" onclick="go('projects')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects</button><button data-v="files" class="" onclick="go('files')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>File</button><button data-v="term" class="" onclick="go('term')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>Terminal</button><button data-v="tunnel" class="" onclick="go('tunnel')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19a4.5 4.5 0 0 0 .4-9A7 7 0 0 0 4.3 12 4 4 0 0 0 6 19z"/></svg>Tunnel</button><button data-v="settings" class="" onclick="go('settings')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z"/></svg>Settings</button></nav>
 <div class="sidefoot"><span class="dot" id="sideDot"></span><span id="sideStat">Menghubungkan…</span><br><span id="sideHost"></span></div>
 </aside>
@@ -2951,9 +2966,9 @@ function phoneCards(d){
  const sig=d.signal,wifi=d.wifi;
  return '<div class="grid">'+
   card('Battery',b?battIcon(b.percent,charging)+' '+b.percent+'%':'—',
-   b?esc(b.status||'')+(b.tempC!=null?' · '+b.tempC+'°C':'')+(b.voltageV?' · '+b.voltageV+' V':'')+(b.viaHelper?' · via battery-helper'+(d.helper?' ('+d.helper.ageSec+' dtk'+(d.helper.stale?', BASI — helper berhenti':'')+')':''):b.viaRoot?' · via root':'')
+   b?esc(b.status||'')+(b.tempC!=null?' · '+b.tempC+'°C':'')+(b.voltageV?' · '+b.voltageV+' V':'')+(b.viaHelper?' · via battery-helper'+(d.helper?' ('+d.helper.ageSec+' dtk'+(d.helper.stale?', BASI — helper berhenti':'')+' · '+esc(d.helper.path)+')':''):b.viaRoot?' · via root':'')
     :'tidak terbaca dari Debian — jalankan battery-helper.sh di Termux (panduan Settings → ROOT / STATUS HP)')+
-  card('Signal',sig&&sig.dbm!=null?sig.dbm+' dBm':(d.wireless?esc(d.wireless.levelDbm)+' dBm':'—'),
+  card('Signal',sig&&sig.dbm!=null?sig.dbm+' dBm':(sig&&sig.operator?esc(sig.operator):(d.wireless?esc(d.wireless.levelDbm)+' dBm':'—')),
    sig?esc([sig.operator,sig.type,sig.asu!=null?'ASU '+sig.asu:''].filter(Boolean).join(' · ')||'via root')
     :(d.wireless?'Wi-Fi link quality '+esc(d.wireless.linkQuality):'tidak terbaca dari Debian'))+
   card('Wi-Fi / Network',wifi&&wifi.ssid?esc(wifi.ssid):(d.ifaces.length?esc(d.ifaces[0].ip):'—'),
@@ -3300,8 +3315,8 @@ vSettings=async function(){
  'Biarkan Termux jalan (jangan swipe-kill). Status HP di Home langsung terisi; umur data tampil di kartu Battery, basi &gt;60 detik ditandai.</div></div>'+
  secHead('REMOTE ACCESS')+'<div class="card"><b>SSH keys</b><div id="sshKeys" class="sub">Memuat…</div></div>'+
  secHead('WEB SERVER')+'<div class="card"><div class="sub">nginx · Installed with the stack. Listens on port 8080.<br>Caddy · install dari Services → Runtimes, switch web server dari aplikasi.</div></div>'+
- secHead('UPDATES')+'<div class="card"><div class="sub">Panel web v1.4.4 · update panel dari kartu Update di atas. Update APK dari aplikasi (GitHub release + installer sistem).</div></div>'+
- secHead('ABOUT')+'<div class="card"><div class="sub">AndroidVPS Panel web v1.4.4 — rombak menyamai APK. Debian runs under proot. Fitur Android murni (battery exemption, foreground service, wake/Wi-Fi lock, install Debian/APK) tetap di aplikasi.</div></div>';
+ secHead('UPDATES')+'<div class="card"><div class="sub">Panel web v1.4.6 · update panel dari kartu Update di atas. Update APK dari aplikasi (GitHub release + installer sistem).</div></div>'+
+ secHead('ABOUT')+'<div class="card"><div class="sub">AndroidVPS Panel web v1.4.6 — rombak menyamai APK. Debian runs under proot. Fitur Android murni (battery exemption, foreground service, wake/Wi-Fi lock, install Debian/APK) tetap di aplikasi.</div></div>';
  main.appendChild(extra);
  antiLockLoad();memLoad();
  const btn=$('rootTestBtn');
@@ -3336,7 +3351,11 @@ async function antiLockLoad(){
     ' · namespace init '+yn(a.nsentered)+
     ((a.lastErrors&&a.lastErrors.length)?'<br><span class="errtxt">'+a.lastErrors.map(esc).join('<br>')+'</span>':'')+
     (a.diag?'<br><span class="sub">diagnosis: '+esc(a.diag)+'</span>':''):'<br>Helper versi lama, belum lapor anti-lock — update + jalankan ulang helper.')+
-   '<br>Keepalive panel '+(d.keepaliveRunning?'jalan ✓':'MATI ✗ — nyalakan Keepalive anti-stop di atas');
+   '<br>Keepalive panel '+(d.keepaliveRunning?'jalan ✓':'MATI ✗ — nyalakan Keepalive anti-stop di atas')+
+   (d.helperDiag?'<br><span class="sub">Path battery.json dicek: '+d.helperDiag.map(function(x){
+     return esc(x.path)+(x.exists?' ✓ '+x.ageSec+' dtk'+(x.ok?'':' JSON rusak'):' ✗')}).join(' · ')+'</span>':'')+
+   '<br>Battery helper: '+(d.battery?d.battery.percent+'% '+esc(d.battery.status||''):'—')+
+   ' · Signal: '+(d.signal?esc([d.signal.dbm!=null?d.signal.dbm+' dBm':'',d.signal.operator,d.signal.type].filter(Boolean).join(' · ')||'—'):'—');
  }catch(e){box.textContent='Gagal memuat status anti-lock: '+e.message}
 }
 function memCheckedSlugs(){
@@ -4248,6 +4267,8 @@ const server = http.createServer(async (req, res) => {
         helperAgeSec: helper ? helper.ageSec : null, helperPath: helper ? helper.path : null,
         helperPid: helper ? helper.helperPid : null,
         antiLock: helper ? helper.antiLock : null,
+        helperDiag: batteryHelperDiag(),
+        battery: helper ? helper.battery : null, signal: helper ? helper.signal : null,
         keepaliveRunning: !!keepalivePid(), rootMode: rootModeOn(),
         command: 'cd ~/androidvps-panel && git pull && su -c "sh $PWD/battery-helper.sh"' });
     }

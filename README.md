@@ -1,5 +1,10 @@
-# AndroidVPS Panel Web v1.4.5
+# AndroidVPS Panel Web v1.4.6
 
+v1.4.6: fix Status HP battery/signal tidak terbaca — helper menulis
+battery.json ke semua folder bersama writable (nsenter namespace init
+bisa mengubah arti /sdcard), battery fallback sysfs power_supply,
+signal fallback cmd phone/getprop, panel menampilkan path sumber +
+umur file + diagnosis path dicek di Settings → Anti-lock.
 v1.4.5: fix anti-lock exit 2 — binary ketemu tapi wrapper app_process
 gagal di namespace/CLASSPATH su Magisk; helper kini relaunch via
 nsenter ke namespace init, export BOOTCLASSPATH framework, fallback
@@ -129,7 +134,7 @@ membunuh biasanya phantom process killer (Android 12+ membunuh
 anak proot), doze network restriction, atau vendor freezer —
 battery exemption saja tidak cukup.
 
-`battery-helper.sh` v1.4.5 (Termux root, satu code curl di atas; relaunch nsenter namespace init + BOOTCLASSPATH + fallback app_process langsung; diagnosis + error asli tampil di log + panel)
+`battery-helper.sh` v1.4.6 (Termux root, satu code curl di atas; relaunch nsenter namespace init + BOOTCLASSPATH + fallback app_process langsung; diagnosis + error asli tampil di log + panel)
 menerapkan + memverifikasi, diterapkan ulang tiap menit:
 
 - kernel partial wake lock `/sys/power/wake_lock` (CPU tidak
@@ -223,7 +228,7 @@ tetap di aplikasi.
 
 ## Paritas per layar APK vs panel
 
-| Layar APK | Panel v1.4.5 | Masih di aplikasi |
+| Layar APK | Panel v1.4.6 | Masih di aplikasi |
 |---|---|---|
 | Home | Ada: System, Start/Stop, Services, Tunnel, Activity + Status HP | Install Debian/stack |
 | Services · Processes | Ada: start/stop/restart, log, config editor | Supervisor backoff APK |

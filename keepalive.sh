@@ -1,5 +1,5 @@
 #!/bin/bash
-# Keepalive panel AndroidVPS v1.4.5: jaga proses di dalam Debian tetap
+# Keepalive panel AndroidVPS v1.4.6: jaga proses di dalam Debian tetap
 # jalan — panel, cloudflared, nginx, dan semua project enabled (termasuk
 # relay port 10001) dicek tiap 15 detik, yang mati di-restart by PID/port.
 # PENTING: script ini TIDAK bisa melawan Android yang membunuh aplikasi
