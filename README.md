@@ -1,4 +1,4 @@
-# AndroidVPS Panel Web v1.4.0
+# AndroidVPS Panel Web v1.4.1
 
 Panel web di dalam Debian HP (aplikasi AndroidVPS), dirombak total
 menyamai APK: label, urutan layar, kartu, pill status, segmented
@@ -82,7 +82,7 @@ anti panel kosong versi lama.
 
 Panel jalan di Debian proot; `/system` Android **tidak ter-bind**
 ke proot, jadi panel tidak bisa membaca `dumpsys` langsung walau
-HP root. `uid=0` di Debian itu root proot palsu — panel v1.4.0
+HP root. `uid=0` di Debian itu root proot palsu — panel v1.4.1
 tidak lagi menghitungnya sebagai root Android; **Tes akses root**
 di Settings menampilkan diagnosis manusiawi (mount yang terlihat,
 su Android vs su Debian, dumpsys ada/tidak).
@@ -123,17 +123,44 @@ colok. Mode root opsional menjalankan perintah tercatat di log
 
 ## Sync dengan aplikasi
 
-State APK (manifest project, jadwal, token) ada di storage
-Android di luar Debian — tidak terbaca panel. Sync lewat
-filesystem bersama: folder projects, `~/.avps`, supervisor conf,
-cron `avps-*`, vhost, config tunnel dibaca realtime; manifest
-panel dicerminkan ke `/root/.avps/panel-projects.json`. Perubahan
-yang menyentuh filesystem Debian muncul dua arah; kontrol
-Android murni tetap di aplikasi.
+Dari source APK: manifest project `projects.json` dan jadwal
+`schedules.json` disimpan di storage internal aplikasi
+(`filesDir`), settings/token di SharedPreferences (token
+terenkripsi) — semuanya **di luar Debian, tidak terjangkau
+panel**. Yang hidup di filesystem Debian bersama dan disync
+dua arah realtime (SSE, tanpa refresh):
+
+- **Projects**: panel scan `/root/projects/*` + `/mnt/projects/*`.
+  Folder buatan APK otomatis diimpor + ditandai badge
+  `APK`/`folder`; runtime/port/command/web root dibaca dari
+  vhost nginx/Caddy `avps-<slug>`, supervisor
+  `avps-<slug>.conf` + `/root/.avps/workers/<slug>.sh`,
+  `ecosystem.config.js`, `.env`, `package.json`/`composer.json`/
+  `go.mod`/`app.py`. Buat project di APK → muncul di panel.
+  Project buatan panel menulis config format APK yang sama
+  (vhost, supervisor, ecosystem, `.env`, `.avps-project.json`
+  per folder, mirror `/root/.avps/panel-projects.json`) supaya
+  terminal/APK melihat file + config-nya. Indikator sync +
+  waktu terakhir sync tampil di halaman Projects.
+- **Services/Databases**: status + kredensial dari
+  `/root/.avps/mariadb.cnf`/`postgres.cnf` bersama.
+- **Schedules**: job APK terbaca dari `/etc/cron.d/avps-*` +
+  script `/root/.avps/jobs/` (nama, jadwal, command); job panel
+  ditulis ke cron.d format sama.
+- **Tunnel**: connector token panel sendiri (token APK
+  terenkripsi di aplikasi); route publik tetap Cloudflare.
+
+Jalan keluar manifest terkunci: **Export** di panel menghasilkan
+manifest format APK persis — import di aplikasi lewat
+**Settings → Project manifest → Import**. Sebaliknya export dari
+aplikasi, **Import** di panel (config langsung digenerate).
+Tanpa langkah manual itu, daftar project APK dan panel disatukan
+lewat folder + config bersama di atas; kontrol Android murni
+tetap di aplikasi.
 
 ## Paritas per layar APK vs panel
 
-| Layar APK | Panel v1.4.0 | Masih di aplikasi |
+| Layar APK | Panel v1.4.1 | Masih di aplikasi |
 |---|---|---|
 | Home | Ada: System, Start/Stop, Services, Tunnel, Activity + Status HP | Install Debian/stack |
 | Services · Processes | Ada: start/stop/restart, log, config editor | Supervisor backoff APK |

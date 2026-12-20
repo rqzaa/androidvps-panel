@@ -8,7 +8,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const net = require('net');
-const PANEL_VERSION = '1.4.0';
+const PANEL_VERSION = '1.4.1';
 const { exec, execFile } = require('child_process');
 
 const PORT = parseInt(process.env.PANEL_PORT || '8091', 10);
@@ -189,9 +189,106 @@ function vhostText(p) {
   if (p.runtime === 'php') return 'server {\n    listen ' + p.port + ';\n    server_name _;\n    root ' + root + ';\n    index index.php index.html;\n    location / { try_files $uri $uri/ /index.php?$query_string; }\n    location ~ \\.php$ {\n        include fastcgi_params;\n        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n        fastcgi_pass unix:/run/php/php-fpm.sock;\n    }\n}\n';
   return 'server {\n    listen ' + p.port + ';\n    server_name _;\n    root ' + root + ';\n    index index.html;\n    location / { try_files $uri $uri/ =404; }\n}\n';
 }
+
+/* ----- Sync APK: folder project + config generated APK di Debian ----- */
+function readTextSafe(f){ try { return fs.readFileSync(f,'utf8'); } catch(e){ return ''; } }
+function enrichProjectFolder(dir, name, root) {
+  const slug = slugify(name);
+  const out = { id:'apk:'+dir, name, slug, runtime:detectType(dir), version:'', path:dir,
+    webRoot: fs.existsSync(path.join(dir,'public/index.php'))?'public':'.', command:'', port:0,
+    mode:'direct', enabled:false, gitUrl:'', createdAt:Date.now(),
+    storage: root==='/mnt/projects'?'shared':'internal', source:'folder' };
+  // config panel per-project (ditulis panel, format field APK)
+  const meta = readJsonFile(path.join(dir,'.avps-project.json'), null);
+  if (meta && typeof meta==='object') {
+    for (const k of ['name','runtime','version','webRoot','command','port','mode','enabled','gitUrl','createdAt','storage'])
+      if (meta[k]!==undefined && meta[k]!=='' && meta[k]!==0) out[k]=meta[k];
+    out.source='panel-config';
+  }
+  // vhost nginx APK: /etc/nginx/conf.d/avps-<slug>.conf (listen/root/fastcgi)
+  for (const vf of ['/etc/nginx/conf.d/avps-'+slug+'.conf', path.join(PANEL_DIR,'vhosts','avps-'+slug+'.conf')]) {
+    const t = readTextSafe(vf); if (!t) continue;
+    out.source='apk'; out.mode='site';
+    const lm=/listen\s+(\d+)/.exec(t); if(lm) out.port=parseInt(lm[1],10);
+    const rm=/root\s+([^;]+);/.exec(t);
+    if(rm){ const rel=path.relative(dir, rm[1].trim()); if(rel && !rel.startsWith('..')) out.webRoot=rel; }
+    if(/fastcgi|index\.php/.test(t)) out.runtime='php'; else if(out.runtime==='static'||!out.command) out.runtime=out.runtime==='php'?'php':'static';
+    break;
+  }
+  // vhost Caddy APK: /etc/caddy/conf.d/avps-<slug>.caddy (:port, root *, php_fastcgi)
+  for (const vf of ['/etc/caddy/conf.d/avps-'+slug+'.caddy', path.join(PANEL_DIR,'vhosts','avps-'+slug+'.caddy')]) {
+    const t = readTextSafe(vf); if (!t) continue;
+    out.source='apk'; out.mode='site';
+    const pm=/^:(\d+)\s*\{/m.exec(t); if(pm&&!out.port) out.port=parseInt(pm[1],10);
+    const rm=/root\s+\*\s+(\S+)/.exec(t);
+    if(rm){ const rel=path.relative(dir, rm[1].trim()); if(rel && !rel.startsWith('..')) out.webRoot=rel; }
+    if(/php_fastcgi/.test(t)) out.runtime='php';
+    break;
+  }
+  // supervisor worker APK: conf + /root/.avps/workers/<slug>.sh (exec /bin/sh -c 'cmd')
+  const sup = readTextSafe('/etc/supervisor/conf.d/avps-'+slug+'.conf');
+  const workerSh = readTextSafe('/root/.avps/workers/'+slug+'.sh');
+  if (sup || workerSh) {
+    out.source='apk'; out.mode='supervisor'; out.runtime='worker'; out.port=0;
+    const cm=/exec \/bin\/sh -c '((?:[^']|'\\'')*)'/.exec(workerSh);
+    if(cm) out.command=cm[1].replace(/'\\''/g,"'");
+    const pm=/export .*PORT=(\d+)/.exec(workerSh); if(pm&&parseInt(pm[1],10)>0) out.port=parseInt(pm[1],10);
+  }
+  // PM2 ecosystem APK
+  const eco = readTextSafe(path.join(dir,'ecosystem.config.js'));
+  if (eco) {
+    out.mode='pm2'; out.runtime='node'; if(out.source==='folder') out.source='apk';
+    const pm=/PORT:\s*['"]?(\d+)/.exec(eco); if(pm&&!out.port) out.port=parseInt(pm[1],10);
+    const sm=/script:\s*['"]([^'"]+)['"]/.exec(eco), am=/args:\s*['"]([^'"]*)['"]/.exec(eco);
+    if(sm&&!out.command) out.command=(sm[1]+' '+(am?am[1]:'')).trim();
+  }
+  // .env PORT
+  const envT = readTextSafe(path.join(dir,'.env'));
+  const epm=/^PORT=(\d+)/m.exec(envT); if(epm&&!out.port) out.port=parseInt(epm[1],10);
+  // deteksi repo/command
+  const det = detectClonedProject(dir);
+  if (!out.command && det.command) out.command=det.command;
+  if (out.source==='folder') { out.runtime=det.runtime; if(det.webRoot) out.webRoot=det.webRoot; }
+  if (!out.command && out.mode!=='site' && out.mode!=='supervisor') out.command=defaultCommand(out.runtime,out.port);
+  if ((out.runtime==='php'||out.runtime==='static') && out.mode==='direct' && !eco) out.mode='site';
+  // git remote
+  const gitCfg = readTextSafe(path.join(dir,'.git','config'));
+  const gm=/url\s*=\s*(\S+)/.exec(gitCfg); if(gm&&!out.gitUrl) out.gitUrl=gm[1];
+  try { out.createdAt = Math.round(fs.statSync(dir).birthtimeMs||fs.statSync(dir).mtimeMs); } catch(e){}
+  return out;
+}
+let _lastSyncAt = null, _lastImported = 0;
+function scanApkProjects(manifest) {
+  let changed=false; let importedNow=0;
+  const byPath=new Map(manifest.map(x=>[x.path,x]));
+  for (const root of [PROJECTS_ROOT,'/mnt/projects']) {
+    let names=[]; try{ names=fs.readdirSync(root); }catch(e){ continue; }
+    for (const name of names) {
+      if (name.startsWith('.')||name==='node_modules') continue;
+      const full=path.join(root,name);
+      try{ if(!fs.statSync(full).isDirectory()) continue; }catch(e){ continue; }
+      const det=enrichProjectFolder(full,name,root);
+      const cur=byPath.get(full);
+      if (!cur) {
+        const proj=Object.assign({},det,{id:crypto.randomBytes(8).toString('hex'),
+          importedAt:Date.now()});
+        manifest.push(proj); byPath.set(full,proj); changed=true; importedNow++;
+      } else if (cur.source==='apk'||cur.source==='folder'||cur.source==='panel-config') {
+        // refresh dari config APK bila berubah di aplikasi
+        for (const k of ['runtime','mode','webRoot','command','gitUrl','storage'])
+          if (det[k] && cur[k]!==det[k]) { cur[k]=det[k]; changed=true; }
+        if (det.port && cur.port!==det.port) { cur.port=det.port; changed=true; }
+        if (cur.source!==det.source && det.source==='apk') { cur.source='apk'; changed=true; }
+      }
+    }
+  }
+  _lastSyncAt=Date.now(); if(importedNow) _lastImported=importedNow;
+  if (changed) saveManifest(manifest);
+  return manifest;
+}
 async function projectList(withDisk) {
-  const manifest = loadManifest();
-  const byPath = new Map(manifest.map(p => [p.path, Object.assign({}, p, { source: 'panel' })]));
+  const manifest = scanApkProjects(loadManifest());
+  const byPath = new Map(manifest.map(p => [p.path, Object.assign({}, p, { source: p.source || 'panel' })]));
   const roots = [PROJECTS_ROOT, '/mnt/projects', '/var/www'];
   for (const root of roots) {
     let names = []; try { names = fs.readdirSync(root); } catch (e) { continue; }
@@ -200,9 +297,7 @@ async function projectList(withDisk) {
       const full = path.join(root, name);
       try { if (!fs.statSync(full).isDirectory()) continue; } catch (e) { continue; }
       if (byPath.has(full)) continue;
-      byPath.set(full, { id: 'detected:' + full, name, slug: slugify(name), runtime: detectType(full),
-        version: '', path: full, webRoot: fs.existsSync(path.join(full, 'public/index.php')) ? 'public' : '.',
-        command: '', port: 0, mode: 'direct', enabled: false, gitUrl: '', storage: root === '/mnt/projects' ? 'shared' : 'internal', source: 'detected' });
+      byPath.set(full, enrichProjectFolder(full, name, root));
     }
   }
   const items = await Promise.all([...byPath.values()].map(async p => {
@@ -276,10 +371,15 @@ function caddyText(p) {
   return ':' + p.port + ' {\n\troot * ' + root + '\n\tencode gzip\n' +
     (p.runtime === 'php' ? '\tphp_fastcgi unix//run/php/php-fpm.sock\n' : '') + '\tfile_server\n}\n';
 }
+function apkManifestEntry(p){ return { id:p.id, name:p.name, slug:p.slug, runtime:p.runtime,
+  version:p.version||'', path:p.path, webRoot:p.webRoot||'.', command:p.command||'',
+  port:p.port||0, mode:p.mode||'direct', enabled:!!p.enabled, gitUrl:p.gitUrl||'',
+  createdAt:p.createdAt||Date.now(), storage:p.storage||'internal' }; }
 function generateProjectConfig(p) {
   const notes = [];
   try {
     fs.mkdirSync(p.path, { recursive: true });
+    try { writeJsonFile(path.join(p.path, '.avps-project.json'), apkManifestEntry(p)); notes.push('.avps-project.json'); } catch(e){}
     const envFile = path.join(p.path, '.env');
     if (!fs.existsSync(envFile)) {
       fs.writeFileSync(envFile, 'HOST=0.0.0.0\nPORT=' + (p.port || '') + '\nNODE_ENV=production\n');
@@ -446,7 +546,12 @@ function apkCronJobs() {
       try {
         const txt = fs.readFileSync(path.join(CRON_DIR, f), 'utf8');
         const line = txt.split('\n').find(l => l.trim() && !l.startsWith('#')) || '';
-        out.push({ id: f, name: f, schedule: line.split(/\s+/).slice(0, 5).join(' '), source: 'apk' });
+        const nm = /scheduled job:\s*(.+)/.exec(txt);
+        let command = '';
+        try { const sh = fs.readFileSync('/root/.avps/jobs/' + f + '.sh', 'utf8');
+          const cm = /cd '[^']*' && (.+)/.exec(sh); if (cm) command = cm[1].replace(/\s*\} >>.*$/, ''); } catch (e) {}
+        out.push({ id: f, name: nm ? nm[1].trim() : f, schedule: line.split(/\s+/).slice(0, 5).join(' '),
+          command, enabled: true, source: 'apk' });
       } catch (e) {}
     }
   } catch (e) {}
@@ -810,17 +915,28 @@ function rootModeOn() { return fs.existsSync(path.join(PANEL_DIR, '.root-mode'))
 function syncState() {
   const roots = [path.join(os.homedir(), '.avps'), '/root/.avps', '/etc/supervisor/conf.d',
     '/etc/cron.d', PROJECTS_ROOT, '/mnt/projects', '/var/www', '/etc/nginx/conf.d', '/etc/caddy/conf.d'];
-  let latest = 0; const found = [];
+  let latest = 0; const found = []; const fp = [];
   for (const p of roots) {
     try {
       const st = fs.statSync(p); found.push(p); if (st.mtimeMs > latest) latest = st.mtimeMs;
-      for (const f of fs.readdirSync(p).slice(0, 80)) {
-        try { const fst = fs.statSync(path.join(p, f)); if (fst.mtimeMs > latest) latest = fst.mtimeMs; } catch (e) {}
+      for (const f of fs.readdirSync(p).slice(0, 120)) {
+        try { const fst = fs.statSync(path.join(p, f));
+          if (fst.mtimeMs > latest) latest = fst.mtimeMs;
+          fp.push(p + '/' + f + ':' + Math.round(fst.mtimeMs)); } catch (e) {}
       }
     } catch (e) {}
   }
-  return { sharedPaths: found, mtime: latest || null, supervisor: supervisorPrograms().map(x => x.name),
-    cronJobs: apkCronJobs().length, note: 'state APK di storage Android tidak terbaca dari Debian; sync lewat filesystem bersama ~/.avps, supervisor, cron, folder projects' };
+  let manifest = [];
+  try { manifest = scanApkProjects(loadManifest()); } catch (e) { manifest = loadManifest(); }
+  return { sharedPaths: found, mtime: latest || null,
+    fingerprint: require('crypto').createHash('md5').update(fp.sort().join('|')).digest('hex'),
+    lastSyncAt: _lastSyncAt, imported: _lastImported,
+    projectsTotal: manifest.length,
+    projectsFromApk: manifest.filter(x => x.source === 'apk' || x.source === 'folder').length,
+    supervisor: supervisorPrograms().map(x => x.name),
+    cronJobs: apkCronJobs().length,
+    locked: ['projects.json + schedules.json + settings/tunnel token di storage Android aplikasi (filesDir/SharedPreferences terenkripsi), tidak terjangkau dari Debian'],
+    note: 'Sync dua arah lewat filesystem bersama: folder /root/projects + /mnt/projects, vhost nginx/caddy, supervisor, cron, ~/.avps. Manifest APK terkunci storage Android — pakai Export di panel lalu Import manifest di aplikasi (Settings → Project manifest), atau sebaliknya.' };
 }
 /* ----- SSE realtime ----- */
 const sseClients = new Set();
@@ -835,7 +951,7 @@ async function liveStats() {
     ramUsed: total - free, ramTotal: total, disk, phone: await phoneStatus(), ts: Date.now() };
 }
 async function liveStatus() {
-  const manifest = loadManifest();
+  const manifest = scanApkProjects(loadManifest());
   const running = manifest.filter(x => projRunning(x)).length;
   return { projectsRunning: running, projectsTotal: manifest.length,
     tunnelUp: !!tunnelPid(), sync: syncState(), ts: Date.now() };
@@ -1245,7 +1361,7 @@ button:hover{filter:brightness(1.07)}
 <label for="token">Token panel</label>
 <input id="token" type="password" name="token" placeholder="Token dari terminal HP" autocomplete="current-password" autofocus>
 <button type="submit">Masuk</button><div class="err">__ERR__</div>
-<div class="foot">Panel web v1.4.0<br>Token ada di terminal AndroidVPS:<br><code>cat ~/panel/.panel-token</code></div>
+<div class="foot">Panel web v1.4.1<br>Token ada di terminal AndroidVPS:<br><code>cat ~/panel/.panel-token</code></div>
 </form></body></html>`;
 
 const APP_HTML = `<!doctype html><html lang="id"><head><meta charset="utf-8">
@@ -1546,7 +1662,7 @@ pre{background:var(--ink);border:1px solid var(--line);border-radius:12px;paddin
 </style></head><body>
 <aside>
 <div class="brand"><div class="mark"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></div>
-<div><b>AndroidVPS</b><span>Panel web v1.4.0</span></div></div>
+<div><b>AndroidVPS</b><span>Panel web v1.4.1</span></div></div>
 <nav id="nav"><button data-v="dash" class="on" onclick="go('dash')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg>Home</button><button data-v="services" class="" onclick="go('services')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>Services</button><button data-v="projects" class="" onclick="go('projects')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects</button><button data-v="files" class="" onclick="go('files')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>File</button><button data-v="term" class="" onclick="go('term')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>Terminal</button><button data-v="tunnel" class="" onclick="go('tunnel')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19a4.5 4.5 0 0 0 .4-9A7 7 0 0 0 4.3 12 4 4 0 0 0 6 19z"/></svg>Tunnel</button><button data-v="settings" class="" onclick="go('settings')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z"/></svg>Settings</button></nav>
 <div class="sidefoot"><span class="dot" id="sideDot"></span><span id="sideStat">Menghubungkan…</span><br><span id="sideHost"></span></div>
 </aside>
@@ -2618,10 +2734,10 @@ function startLive(){
     try{
       const d=JSON.parse(e.data);
       if(d.sync&&d.sync.mtime){
-        if(lastSyncMtime&&d.sync.mtime!==lastSyncMtime&&(view==='projects'||view==='services')){
+        if(lastSyncMtime&&(d.sync.fingerprint||d.sync.mtime)!==lastSyncMtime&&(view==='projects'||view==='services'||view==='tunnel')){
           toast('State APK berubah, memuat ulang'); go(view);
         }
-        lastSyncMtime=d.sync.mtime;
+        lastSyncMtime=d.sync.fingerprint||d.sync.mtime;
       }
     }catch(err){}
   });
@@ -2855,15 +2971,16 @@ vProjects=async function(){
  '<button class="btn primary" onclick="projForm(null)">＋ New</button> '+
  '<a class="btn" href="/api/projects/manifest">Export</a> '+
  '<label class="btn" style="cursor:pointer">Import<input type="file" class="hide" accept=".json" onchange="projImport(this)"></label></div>'+
- '<div id="projBody">'+skel(3)+'</div>';
+ '<div id="syncBar" class="sub" style="margin-bottom:12px">Sync APK: memeriksa folder project…</div><div id="projBody">'+skel(3)+'</div>';
  const d=await api('/api/projects/list');if(view!=='projects')return;
  projCache=d.items||[];
+ if(d.sync&&$('syncBar'))$('syncBar').innerHTML='Sync APK · terakhir '+new Date(d.sync.lastSyncAt||Date.now()).toLocaleTimeString()+' · '+d.sync.projectsTotal+' project ('+d.sync.projectsFromApk+' dari folder APK)'+(d.sync.imported?' · '+d.sync.imported+' baru diimpor':'')+'<br><span class="muted">Folder /root/projects + config vhost/supervisor terbaca realtime. Manifest APK terkunci storage Android — Export di sini, Import manifest di aplikasi.</span>';
  const totalDisk=projCache.reduce(function(a,p){return a+(p.disk||0)},0);
  if(totalDisk)$('projSub').textContent='Sites, apps and workers · '+fmt(totalDisk)+' on disk.';
  $('projBody').innerHTML=projCache.length?projCache.map(function(p){
   const status=p.running?'Running':(p.enabled?'Stopped':'Stopped');
   return '<div class="card fadeup" style="margin-bottom:12px"><div class="svc"><span class="dot'+(p.running?'':' down')+'" style="width:10px;height:10px"></span>'+
-   '<div style="flex:1;min-width:170px"><b>'+esc(p.name)+'</b><div class="sub">'+esc(p.runtime)+(p.version?' '+esc(p.version):'')+' · '+esc(p.mode||'direct')+(p.port?' · :'+p.port:'')+(p.storage==='shared'?' · shared':'')+'</div></div>'+pill(status)+'</div>'+
+   '<div style="flex:1;min-width:170px"><b>'+esc(p.name)+'</b>'+(p.source==='apk'?' <span class="badge">APK</span>':p.source==='folder'?' <span class="badge warn">folder</span>':' <span class="badge">panel</span>')+'<div class="sub">'+esc(p.runtime)+(p.version?' '+esc(p.version):'')+' · '+esc(p.mode||'direct')+(p.port?' · :'+p.port:'')+(p.storage==='shared'?' · shared':'')+'</div></div>'+pill(status)+'</div>'+
    '<div class="mono sub">'+esc(p.path)+'</div>'+
    (p.command?'<div class="mono sub">'+esc(p.command)+'</div>':'')+
    (p.webRoot&&p.webRoot!=='.'?'<div class="sub">web root: '+esc(p.webRoot)+'</div>':'')+
@@ -3003,8 +3120,8 @@ vSettings=async function(){
  'Biarkan Termux jalan (jangan swipe-kill). Status HP di Home langsung terisi; umur data tampil di kartu Battery, basi &gt;60 detik ditandai.</div></div>'+
  secHead('REMOTE ACCESS')+'<div class="card"><b>SSH keys</b><div id="sshKeys" class="sub">Memuat…</div></div>'+
  secHead('WEB SERVER')+'<div class="card"><div class="sub">nginx · Installed with the stack. Listens on port 8080.<br>Caddy · install dari Services → Runtimes, switch web server dari aplikasi.</div></div>'+
- secHead('UPDATES')+'<div class="card"><div class="sub">Panel web v1.4.0 · update panel dari kartu Update di atas. Update APK dari aplikasi (GitHub release + installer sistem).</div></div>'+
- secHead('ABOUT')+'<div class="card"><div class="sub">AndroidVPS Panel web v1.4.0 — rombak menyamai APK. Debian runs under proot. Fitur Android murni (battery exemption, foreground service, wake/Wi-Fi lock, install Debian/APK) tetap di aplikasi.</div></div>';
+ secHead('UPDATES')+'<div class="card"><div class="sub">Panel web v1.4.1 · update panel dari kartu Update di atas. Update APK dari aplikasi (GitHub release + installer sistem).</div></div>'+
+ secHead('ABOUT')+'<div class="card"><div class="sub">AndroidVPS Panel web v1.4.1 — rombak menyamai APK. Debian runs under proot. Fitur Android murni (battery exemption, foreground service, wake/Wi-Fi lock, install Debian/APK) tetap di aplikasi.</div></div>';
  main.appendChild(extra);
  const btn=$('rootTestBtn');
  if(btn)btn.onclick=async function(){spinBtn(btn,true);let d;try{d=await post('/api/settings/root-test',{})}catch(e){d={verdict:'Tes gagal: '+e.message}}
@@ -3437,7 +3554,7 @@ const server = http.createServer(async (req, res) => {
         sharedReady: fs.existsSync('/mnt/projects') });
     }
     if (p === '/api/projects/list') return json(res, 200, { items: await projectList(true),
-      nextPort: await nextFreePort(loadManifest()) });
+      sync: syncState(), nextPort: await nextFreePort(loadManifest()) });
     if (p === '/api/projects/create' && req.method === 'POST') {
       const d = await readJson(req);
       const name = String(d.name || '').trim();
@@ -3524,12 +3641,10 @@ const server = http.createServer(async (req, res) => {
       if (!fs.existsSync(dir)) return json(res, 404, { error: 'folder tidak ada' });
       const manifest = loadManifest();
       if (manifest.some(x => x.path === dir)) return json(res, 400, { error: 'sudah ada di manifest' });
-      const runtime = detectType(dir);
-      const proj = { id: crypto.randomBytes(8).toString('hex'), name: path.basename(dir), slug: slugify(path.basename(dir)),
-        runtime, version: '', path: dir, webRoot: fs.existsSync(path.join(dir, 'public/index.php')) ? 'public' : '.',
-        command: '', port: runtime === 'worker' ? 0 : await nextFreePort(manifest),
-        mode: (runtime === 'static' || runtime === 'php') ? 'site' : 'direct',
-        enabled: false, gitUrl: '', createdAt: Date.now(), storage: dir.startsWith('/mnt/projects') ? 'shared' : 'internal' };
+      const det = enrichProjectFolder(dir, path.basename(dir), path.dirname(dir));
+      const proj = Object.assign({}, det, { id: crypto.randomBytes(8).toString('hex'),
+        port: det.port || (det.runtime === 'worker' ? 0 : await nextFreePort(manifest)),
+        importedAt: Date.now() });
       manifest.push(proj); saveManifest(manifest);
       return json(res, 200, { ok: true, project: proj });
     }
@@ -3581,7 +3696,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/projects/manifest') {
       res.writeHead(200, { 'Content-Type': 'application/json',
         'Content-Disposition': 'attachment; filename="androidvps-projects-manifest.json"' });
-      return res.end(JSON.stringify(loadManifest(), null, 2));
+      return res.end(JSON.stringify(scanApkProjects(loadManifest()).map(apkManifestEntry), null, 2));
     }
     if (p === '/api/projects/import' && req.method === 'POST') {
       const d = await readJson(req);
@@ -3599,6 +3714,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 400, { error: 'manifest punya port invalid/reserved' });
       if (new Set(ports).size !== ports.length) return json(res, 400, { error: 'dua project pakai port sama' });
       saveManifest(imported);
+      for (const x of imported) { try { generateProjectConfig(x); } catch(e){} }
       return json(res, 200, { ok: true, count: imported.length });
     }
 
