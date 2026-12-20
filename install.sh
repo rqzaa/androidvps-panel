@@ -26,8 +26,14 @@ chmod +x "$DIR/start.sh"
 cat > "$DIR/stop.sh" <<'EOS'
 #!/bin/bash
 # Matikan panel by PID (bukan pkill -f)
-for pid in $(ps aux | grep '[s]erver.js' | awk '{print $2}'); do kill "$pid" 2>/dev/null || true; done
 for pid in $(ps aux | grep '[s]tart.sh' | awk '{print $2}'); do kill "$pid" 2>/dev/null || true; done
+for pid in $(ps aux | grep '[s]erver.js' | awk '{print $2}'); do
+  if [ "$(readlink /proc/$pid/cwd 2>/dev/null)" = "$HOME/panel" ]; then kill "$pid" 2>/dev/null || true; fi
+done
+sleep 1
+for pid in $(ps aux | grep '[s]erver.js' | awk '{print $2}'); do
+  if [ "$(readlink /proc/$pid/cwd 2>/dev/null)" = "$HOME/panel" ]; then kill -9 "$pid" 2>/dev/null || true; fi
+done
 echo "Panel dimatikan."
 EOS
 chmod +x "$DIR/stop.sh"
@@ -42,8 +48,19 @@ if [ -f "$DIR/keepalive.sh" ]; then
   nohup bash "$DIR/keepalive.sh" >/dev/null 2>&1 &
 fi
 
+VER=$(grep -m1 -o "PANEL_VERSION = '[0-9.]*'" "$DIR/server.js" | grep -o '[0-9.]*' || echo '?')
+OK=""
+for i in 1 2 3 4 5; do
+  sleep 1
+  if curl -s --max-time 3 http://127.0.0.1:8091/login 2>/dev/null | grep -q "Panel web v$VER"; then OK=1; break; fi
+done
 echo "==============================================="
-echo "Panel jalan: http://127.0.0.1:8091"
+if [ -n "$OK" ]; then
+  echo "Panel v$VER jalan dan terverifikasi: http://127.0.0.1:8091"
+else
+  echo "PERINGATAN: panel v$VER belum terverifikasi di port 8091."
+  echo "Cek log: tail -20 ~/panel/panel.log"
+fi
 if [ -f "$DIR/.panel-token" ]; then
   echo "Token login: $(cat "$DIR/.panel-token")"
 else

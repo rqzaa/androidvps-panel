@@ -8,7 +8,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const net = require('net');
-const PANEL_VERSION = '1.2.1';
+const PANEL_VERSION = '1.2.2';
 const { exec, execFile } = require('child_process');
 
 const PORT = parseInt(process.env.PANEL_PORT || '8091', 10);
@@ -685,7 +685,7 @@ button:hover{filter:brightness(1.07)}
 <label for="token">Token panel</label>
 <input id="token" type="password" name="token" placeholder="Token dari terminal HP" autocomplete="current-password" autofocus>
 <button type="submit">Masuk</button><div class="err">__ERR__</div>
-<div class="foot">Token ada di terminal AndroidVPS:<br><code>cat ~/panel/.panel-token</code></div>
+<div class="foot">Panel web v1.2.2<br>Token ada di terminal AndroidVPS:<br><code>cat ~/panel/.panel-token</code></div>
 </form></body></html>`;
 
 const APP_HTML = `<!doctype html><html lang="id"><head><meta charset="utf-8">
@@ -698,7 +698,8 @@ aside{width:232px;flex:none;background:#0E0F11;border-right:1px solid var(--line
 .brand{display:flex;align-items:center;gap:11px;padding:2px 8px 18px}
 .brand .mark{width:38px;height:38px;border-radius:11px;background:var(--accent);color:var(--accent-ink);display:flex;align-items:center;justify-content:center;flex:none}
 .brand b{font-size:16px;letter-spacing:-.02em;display:block}.brand span{font-size:12px;color:var(--sub)}
-nav{display:flex;flex-direction:column;gap:4px}
+nav{display:flex;flex-direction:column;gap:4px;opacity:1;visibility:visible}
+aside,main{opacity:1;visibility:visible}
 nav button{display:flex;align-items:center;gap:11px;background:none;border:0;color:var(--sub);padding:11px 12px;border-radius:12px;cursor:pointer;font-size:14.5px;text-align:left;width:100%}
 nav button svg{flex:none}nav button:hover{background:var(--raised);color:var(--text)}
 nav button.on{background:rgba(227,164,85,.14);color:var(--accent);font-weight:600}
@@ -763,14 +764,14 @@ a{color:var(--accent);text-decoration:none;cursor:pointer}a:hover{text-decoratio
 canvas#spark{width:100%;height:64px;display:block;margin-top:10px}
 
 /* ===== v1.2 animasi (transform+opacity saja, ringan) ===== */
-@keyframes fadeUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
-@keyframes pageIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes fadeUp{from{transform:translateY(10px)}to{transform:none}}
+@keyframes pageIn{from{transform:translateY(6px)}to{transform:none}}
 @keyframes pulseDot{0%,100%{box-shadow:0 0 0 3px rgba(119,201,139,.15)}50%{box-shadow:0 0 0 6px rgba(119,201,139,.05)}}
 @keyframes shimmer{from{background-position:200% 0}to{background-position:-200% 0}}
 @keyframes spin{to{transform:rotate(360deg)}}
-@keyframes toastIn{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
-@keyframes modalIn{from{opacity:0;transform:scale(.96) translateY(8px)}to{opacity:1;transform:none}}
-@keyframes termIn{from{opacity:0}to{opacity:1}}
+@keyframes toastIn{from{transform:translateY(14px)}to{transform:none}}
+@keyframes modalIn{from{transform:scale(.96) translateY(8px)}to{transform:none}}
+@keyframes termIn{from{transform:translateY(4px)}to{transform:none}}
 main>*{animation:pageIn .28s ease both}
 .fadeup{animation:fadeUp .35s ease both}
 .card{transition:transform .18s ease,border-color .18s ease}
@@ -802,6 +803,8 @@ button.loading::after{content:"";width:13px;height:13px;margin-left:8px;border-r
 @media(prefers-reduced-motion:reduce){
  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
 }
+#errBanner{display:none;position:fixed;left:16px;right:16px;bottom:16px;z-index:90;background:#2a1214;border:1px solid var(--danger);color:#ffb4b4;border-radius:12px;padding:12px 16px;box-shadow:0 16px 40px rgba(0,0,0,.5);font-size:13.5px;line-height:1.55;word-break:break-word}
+#errBanner.show{display:block}
 .kv{display:grid;grid-template-columns:170px 1fr;gap:10px 16px;font-size:14.5px}
 .kv dt{color:var(--sub)}.kv dd{margin:0;word-break:break-word}
 @media(max-width:820px){
@@ -816,12 +819,14 @@ button.loading::after{content:"";width:13px;height:13px;margin-left:8px;border-r
 </style></head><body>
 <aside>
 <div class="brand"><div class="mark"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></div>
-<div><b>AndroidVPS</b><span>Panel web</span></div></div>
+<div><b>AndroidVPS</b><span>Panel web v1.2.2</span></div></div>
 <nav id="nav"><button data-v="dash" class="on" onclick="go('dash')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg>Dashboard</button><button data-v="services" class="" onclick="go('services')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>Services</button><button data-v="projects" class="" onclick="go('projects')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects</button><button data-v="files" class="" onclick="go('files')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>File</button><button data-v="term" class="" onclick="go('term')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>Terminal</button><button data-v="tunnel" class="" onclick="go('tunnel')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19a4.5 4.5 0 0 0 .4-9A7 7 0 0 0 4.3 12 4 4 0 0 0 6 19z"/></svg>Tunnel</button><button data-v="settings" class="" onclick="go('settings')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z"/></svg>Settings</button></nav>
 <div class="sidefoot"><span class="dot" id="sideDot"></span><span id="sideStat">Menghubungkan…</span><br><span id="sideHost"></span></div>
 </aside>
-<main id="main"><div class="card empty">Memuat panel…</div></main>
+<div id="errBanner"></div><main id="main"><div class="pagehead"><div><h2>Dashboard</h2><p>Monitoring server Debian di HP kamu</p></div></div><div class="card empty">Memuat dashboard…<br><span class="muted">Kalau tulisan ini tidak berubah lebih dari 10 detik, screenshot halaman ini dan kirim ke Muse.</span></div></main><noscript><div style="position:fixed;inset:auto 16px 16px 16px;background:#3a1515;border:1px solid #F06A6A;color:#ffd7d7;border-radius:12px;padding:14px 16px;z-index:99">JavaScript mati di browser ini, panel butuh JavaScript. Menu di kiri tetap terlihat; nyalakan JavaScript lalu refresh.</div></noscript>
 <script>
+window.addEventListener('error',function(e){try{var b=document.getElementById('errBanner');if(b){b.className='show';b.textContent='Error panel: '+((e&&e.message)||'tidak diketahui')+' — screenshot tulisan ini dan kirim ke Muse.'}}catch(_){}});
+window.addEventListener('unhandledrejection',function(e){try{var b=document.getElementById('errBanner');if(b){b.className='show';b.textContent='Error panel: '+((e&&e.reason&&(e.reason.message||e.reason))||'tidak diketahui')+' — screenshot tulisan ini dan kirim ke Muse.'}}catch(_){}});
 const ICONS={
 dash:'<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg>',
 services:'<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>',
@@ -839,8 +844,8 @@ function pct(used,total){return total?Math.min(100,Math.round(used/total*100)):0
 function bar(p){return '<div class="bar"><i class="'+(p>=90?'hot':'')+'" style="width:'+p+'%"></i></div>'}
 function head(t,sub){return '<div class="pagehead"><div><h2>'+t+'</h2><p>'+sub+'</p></div><div class="spacer"></div><span class="badge"><span class="dot" style="margin:0"></span>Panel online</span></div>'}
 function renderNav(){document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b.dataset.v===view))}
-function go(v){view=v;try{history.replaceState(null,'','#'+v)}catch(e){}renderNav();const fn={dash:vDash,services:vServices,projects:vProjects,files:vFiles,term:vTerm,tunnel:vTunnel,settings:vSettings}[v]||vDash;Promise.resolve().then(fn).catch(err=>{console.error(err);$('main').innerHTML=head('Ada error','Halaman ini gagal dimuat, menu lain tetap bisa dibuka')+'<div class="card"><div class="lbl">Error</div><div class="sub mono">'+esc(err&&err.message||err)+'</div>'+'<div class="row"><button class="btn primary" onclick="go(\\''+v+'\\')">Coba lagi</button>'+'<button class="btn" onclick="location.reload()">Refresh panel</button></div></div>'})}
-async function api(p,opt){const r=await fetch(p,opt);return r.json()}
+function go(v){view=v;try{history.replaceState(null,'','#'+v)}catch(e){}renderNav();try{$('main').innerHTML='<div class="card empty">Memuat…</div>'}catch(e){}const fn={dash:vDash,services:vServices,projects:vProjects,files:vFiles,term:vTerm,tunnel:vTunnel,settings:vSettings}[v]||vDash;Promise.resolve().then(fn).catch(err=>{console.error(err);$('main').innerHTML=head('Ada error','Halaman ini gagal dimuat, menu lain tetap bisa dibuka')+'<div class="card"><div class="lbl">Error</div><div class="sub mono">'+esc(err&&err.message||err)+'</div>'+'<div class="row"><button class="btn primary" onclick="go(\\''+v+'\\')">Coba lagi</button>'+'<button class="btn" onclick="location.reload()">Refresh panel</button></div></div>'})}
+async function api(p,opt){opt=opt||{};const ctl=('AbortController' in window)?new AbortController():null;const to=ctl?setTimeout(()=>ctl.abort(),8000):null;try{const r=await fetch(p,Object.assign({},opt,ctl?{signal:ctl.signal}:{}));if(r.status===401){location.href='/login';throw new Error('Sesi habis, login lagi')}return await r.json()}catch(e){if(e&&e.name==='AbortError')throw new Error('Server tidak menjawab 8 detik ('+p+')');throw e}finally{if(to)clearTimeout(to)}}
 
 
 const ANSI_FG={30:'#4b5563',31:'#f87171',32:'#77C98B',33:'#E3A455',34:'#60a5fa',35:'#c084fc',36:'#22d3ee',37:'#F2F4F7',90:'#9ca3af',91:'#fca5a5',92:'#86efac',93:'#fcd34d',94:'#93c5fd',95:'#d8b4fe',96:'#67e8f9',97:'#ffffff'};
@@ -890,7 +895,7 @@ async function vDash(){
  dash();
 }
 async function dash(){
- let s;try{s=await api('/api/stats')}catch(e){if(view==='dash'&&$('hero'))$('hero').innerHTML='<div><div class="big">Gagal memuat status</div><div class="sub">'+esc(e.message||e)+'</div></div>';return}
+ let s;try{s=await api('/api/stats')}catch(e){if(view==='dash'&&$('hero'))$('hero').innerHTML='<div><div class="big">Gagal memuat status</div><div class="sub">'+esc(e.message||e)+'</div><div class="row"><button class="btn primary" onclick="dash()">Coba lagi</button><button class="btn" onclick="location.reload()">Refresh panel</button></div></div>';return}
  if(view!=='dash')return;
  $('sideStat').textContent='Server jalan';$('sideHost').textContent=s.hostname+' · '+s.platform;
  const load1=parseFloat(s.load)||0;loadHist.push(load1);if(loadHist.length>60)loadHist.shift();
@@ -1166,10 +1171,7 @@ function skel(n){let h='';for(let i=0;i<(n||3);i++)h+='<div class="card skel"><d
 function tabsHtml(tabs, active, fn){
   return '<div class="tabs">'+tabs.map(t=>'<button class="'+(t[0]===active?'on':'')+'" onclick="'+fn+'(this.dataset.t)" data-t="'+t[0]+'">'+t[1]+'</button>').join('')+'</div>';
 }
-async function post(p, body){
-  const r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
-  return r.json();
-}
+async function post(p, body){return api(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})})}
 function spinBtn(btn, on){ if(!btn)return; btn.disabled=!!on; btn.classList.toggle('loading',!!on); }
 
 /* ---------- Dashboard ringkasan ---------- */
