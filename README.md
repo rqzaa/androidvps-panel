@@ -1,8 +1,10 @@
-# AndroidVPS Panel Web v1.3.2
+# AndroidVPS Panel Web v1.4.0
 
 Panel web di dalam Debian HP (aplikasi AndroidVPS), dirombak total
-menyamai APK: label, urutan layar, kartu, pill status, dan segmented
-tab mengikuti aplikasi. Satu file Node.js nol dependency, ringan
+menyamai APK: label, urutan layar, kartu, pill status, segmented
+tab, switch, chips, tombol, input, dan dialog mengikuti design
+system Compose aplikasi (token warna/radius/spacing/tipografi persis
+`ui/theme` + `Components.kt` APK). Satu file Node.js nol dependency, ringan
 untuk HP kentang. HP cukup menjalankan aplikasi AndroidVPS; panel
 diakses dari browser PC lewat LAN (`http://IP-HP:8091`) atau
 Cloudflare Tunnel.
@@ -80,7 +82,7 @@ anti panel kosong versi lama.
 
 Panel jalan di Debian proot; `/system` Android **tidak ter-bind**
 ke proot, jadi panel tidak bisa membaca `dumpsys` langsung walau
-HP root. `uid=0` di Debian itu root proot palsu — panel v1.3.2
+HP root. `uid=0` di Debian itu root proot palsu — panel v1.4.0
 tidak lagi menghitungnya sebagai root Android; **Tes akses root**
 di Settings menampilkan diagnosis manusiawi (mount yang terlihat,
 su Android vs su Debian, dumpsys ada/tidak).
@@ -131,7 +133,7 @@ Android murni tetap di aplikasi.
 
 ## Paritas per layar APK vs panel
 
-| Layar APK | Panel v1.3.2 | Masih di aplikasi |
+| Layar APK | Panel v1.4.0 | Masih di aplikasi |
 |---|---|---|
 | Home | Ada: System, Start/Stop, Services, Tunnel, Activity + Status HP | Install Debian/stack |
 | Services · Processes | Ada: start/stop/restart, log, config editor | Supervisor backoff APK |

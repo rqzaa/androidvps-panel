@@ -8,7 +8,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const net = require('net');
-const PANEL_VERSION = '1.3.2';
+const PANEL_VERSION = '1.4.0';
 const { exec, execFile } = require('child_process');
 
 const PORT = parseInt(process.env.PANEL_PORT || '8091', 10);
@@ -841,7 +841,7 @@ async function liveStatus() {
     tunnelUp: !!tunnelPid(), sync: syncState(), ts: Date.now() };
 }
 
-/* ===== v1.3.2: rombak samain APK, perbaikan root/perf/sync ===== */
+/* ===== v1.4.0: rombak samain APK, perbaikan root/perf/sync ===== */
 function execP(file, args, timeoutMs) {
   return new Promise(resolve => {
     execFile(file, args || [], { timeout: timeoutMs || 8000, maxBuffer: 4 * 1024 * 1024 },
@@ -1226,14 +1226,14 @@ const LOGIN_HTML = `<!doctype html><html lang="id"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 100 100%27%3E%3Crect width=%27100%27 height=%27100%27 rx=%2722%27 fill=%27%23E3A455%27/%3E%3C/svg%3E"><title>AndroidVPS Panel — Login</title>
 <style>
 *{box-sizing:border-box}body{background:#0B0C0E;color:#F2F4F7;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}
-.card{width:min(92vw,380px);background:#141619;border:1px solid #2C3137;border-radius:20px;padding:32px 28px;box-shadow:0 24px 60px rgba(0,0,0,.5)}
+.card{width:min(92vw,380px);background:#1B1E22;border:0;border-radius:20px;padding:24px;box-shadow:0 24px 60px rgba(0,0,0,.5)}
 .logo{display:flex;align-items:center;gap:12px;margin-bottom:22px}
 .logo .mark{width:44px;height:44px;border-radius:12px;background:#E3A455;color:#1A1207;display:flex;align-items:center;justify-content:center;flex:none}
 .logo h1{font-size:21px;margin:0;letter-spacing:-.02em}.logo p{margin:2px 0 0;color:#A7AFB8;font-size:13px}
 label{display:block;font-size:13px;color:#A7AFB8;margin-bottom:8px}
-input{width:100%;background:#1B1E22;border:1px solid #2C3137;color:#F2F4F7;padding:13px 14px;border-radius:12px;font-size:16px;outline:none}
-input:focus{border-color:#E3A455;box-shadow:0 0 0 3px rgba(227,164,85,.18)}
-button{width:100%;margin-top:16px;background:#E3A455;border:0;color:#1A1207;font-weight:700;padding:13px;border-radius:12px;font-size:16px;cursor:pointer}
+input{width:100%;background:#141619;border:1px solid #2C3137;color:#F2F4F7;padding:14px 16px;min-height:56px;border-radius:10px;font-size:16px;line-height:24px;outline:none;caret-color:#E3A455}
+input:focus{border-color:#E3A455;box-shadow:inset 0 0 0 1px #E3A455}
+button{width:100%;margin-top:16px;background:#E3A455;border:0;color:#1A1207;font-weight:500;min-height:52px;padding:14px;border-radius:12px;font-size:14px;line-height:18px;cursor:pointer}
 button:hover{filter:brightness(1.07)}
 .err{color:#F06A6A;min-height:20px;margin-top:12px;font-size:14px;text-align:center}
 .foot{margin-top:18px;color:#A7AFB8;font-size:12px;text-align:center;line-height:1.5}
@@ -1245,7 +1245,7 @@ button:hover{filter:brightness(1.07)}
 <label for="token">Token panel</label>
 <input id="token" type="password" name="token" placeholder="Token dari terminal HP" autocomplete="current-password" autofocus>
 <button type="submit">Masuk</button><div class="err">__ERR__</div>
-<div class="foot">Panel web v1.3.2<br>Token ada di terminal AndroidVPS:<br><code>cat ~/panel/.panel-token</code></div>
+<div class="foot">Panel web v1.4.0<br>Token ada di terminal AndroidVPS:<br><code>cat ~/panel/.panel-token</code></div>
 </form></body></html>`;
 
 const APP_HTML = `<!doctype html><html lang="id"><head><meta charset="utf-8">
@@ -1385,10 +1385,168 @@ button.loading::after{content:"";width:13px;height:13px;margin-left:8px;border-r
 .btn.big{padding:13px 20px;border-radius:12px;font-size:15px}
 .card.click{cursor:pointer}.sysgrid{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}
 select{background:var(--raised);border:1px solid var(--line);color:var(--text);border-radius:11px;padding:10px 13px}
+
+/* ===== v1.4.0 design system persis APK (Compose Material3) =====
+   Token Color.kt: Ink #0B0C0E Surface #141619 SurfaceRaised #1B1E22 Line #2C3137
+   TextPrimary #F2F4F7 TextSecondary #A7AFB8 Accent #E3A455 AccentInk #1A1207
+   Success #77C98B Danger #F06A6A. Shapes: 6/8/12/16/20. Panel radius14 pad16.
+   PrimaryButton h52 r12. ChoiceChip r8 pad8/12. Segmented r10 pad4 item r8 h48.
+   Input OutlinedTextField r10 container SurfaceRaised/Surface focus Accent.
+   Dialog AlertDialog container SurfaceRaised r20, Cancel TextSecondary, Create Accent.
+   Switch checked track Accent thumb AccentInk, unchecked track SurfaceRaised thumb TextSecondary.
+   Nav indicator Accent, selected icon AccentInk, label Accent, unselected TextSecondary. */
+:root{--ink:#0B0C0E;--surface:#141619;--raised:#1B1E22;--line:#2C3137;--text:#F2F4F7;--sub:#A7AFB8;--accent:#E3A455;--accent-ink:#1A1207;--ok:#77C98B;--danger:#F06A6A;
+--accent12:rgba(227,164,85,.12);--ok12:rgba(119,201,139,.12);--danger12:rgba(240,106,106,.12);--line70:rgba(44,49,55,.7)}
+html{scrollbar-color:#2C3137 #0B0C0E}
+body{font-family:Roboto,system-ui,-apple-system,"Segoe UI",sans-serif;font-size:14px;line-height:20px;-webkit-tap-highlight-color:transparent}
+::-webkit-scrollbar{width:10px;height:10px}::-webkit-scrollbar-thumb{background:#2C3137;border-radius:99px;border:2px solid #0B0C0E}::-webkit-scrollbar-track{background:transparent}
+::selection{background:rgba(227,164,85,.35)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+/* sidebar = NavigationBar vertikal */
+aside{background:var(--ink);border-right:1px solid var(--line);width:248px;padding:16px 12px}
+.brand{padding:4px 12px 16px}.brand b{font-size:16px;line-height:22px;font-weight:500;letter-spacing:0}
+.brand span{font-size:12px;line-height:16px;letter-spacing:.2px}
+nav{gap:2px}
+nav button{gap:12px;padding:10px 16px;border-radius:999px;font-size:14px;line-height:18px;font-weight:500;color:var(--sub);transition:background .15s,color .15s}
+nav button svg{width:24px;height:24px}
+nav button:hover{background:rgba(227,164,85,.08);color:var(--text);transform:none}
+nav button:active{background:rgba(227,164,85,.16)}
+nav button.on{background:var(--accent);color:var(--accent-ink);font-weight:500}
+.sidefoot{border-top:1px solid var(--line);font-size:12px;line-height:16px;letter-spacing:.2px;padding:12px 12px 0}
+main{padding:16px 20px 24px;max-width:1080px}
+.pagehead{margin-bottom:14px;align-items:center}
+.pagehead h2,.termhead h2{font-size:24px;line-height:30px;font-weight:600;letter-spacing:-.2px}
+.pagehead p{font-size:14px;line-height:20px;margin-top:4px}
+.eyebrow{font-size:12px;line-height:16px;font-weight:500;letter-spacing:.2px;margin-bottom:6px}
+.sechead{margin:18px 0 12px}.sechead h3{font-size:12px;line-height:16px;font-weight:500;letter-spacing:.2px;color:var(--sub)}
+.sechead a{font-size:14px;line-height:18px;font-weight:500;color:var(--accent);padding:6px 8px;border-radius:999px}
+.sechead a:hover{background:var(--accent12);text-decoration:none}
+h3.sec{font-size:12px;line-height:16px;font-weight:500;letter-spacing:.2px;text-transform:uppercase;color:var(--sub);margin:18px 0 12px}
+/* Panel card APK */
+.card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:16px;transition:none}
+.card:hover{transform:none;border-color:var(--line)}
+.card .lbl,.lbl{font-size:12px;line-height:16px;font-weight:500;letter-spacing:.2px;text-transform:uppercase;color:var(--sub);margin-bottom:3px}
+.card .val{font-size:16px;line-height:22px;font-weight:500;letter-spacing:0}
+.card .sub,.sub{font-size:14px;line-height:20px;color:var(--sub);margin-top:4px}
+.muted{font-size:14px;line-height:20px;color:var(--sub)}
+.grid{gap:12px}
+.hero .big{font-size:20px;line-height:26px;font-weight:600}
+.svc b{font-size:16px;line-height:22px;font-weight:500}
+.svc .sub{font-size:14px;line-height:20px}
+.svc .ic{background:var(--raised);border-radius:12px}
+.svcrow{padding:12px 0;border-bottom:1px solid var(--line70)}
+/* StatusPill + StatusDot APK */
+.badge{padding:5px 10px;gap:6px;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.2px;background:var(--ok12);color:var(--ok)}
+.badge.down{background:var(--danger12);color:var(--danger)}
+.badge.warn{background:var(--accent12);color:var(--accent)}
+.dot{width:8px;height:8px;box-shadow:none;animation:none;margin-right:0}
+.badge .dot{width:6px;height:6px}
+.dot.down{background:var(--danger);box-shadow:none}
+/* Buttons: TextButton / filled / outlined Material3 */
+.btn{position:relative;overflow:hidden;background:transparent;border:1px solid transparent;color:var(--accent);
+ padding:10px 12px;min-height:40px;border-radius:999px;font-size:14px;line-height:18px;font-weight:500;
+ display:inline-flex;align-items:center;justify-content:center;gap:8px;transition:background .15s,color .15s}
+.btn:hover{background:var(--accent12);color:var(--accent);transform:none;border-color:transparent}
+.btn:active{background:rgba(227,164,85,.2);transform:none}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:500;padding:10px 24px}
+.btn.primary:hover{background:var(--accent);filter:brightness(1.06);color:var(--accent-ink)}
+.btn.primary:active{filter:brightness(.94)}
+.btn.big{min-height:52px;border-radius:12px;padding:14px 24px;font-size:14px;line-height:18px}
+.btn.danger{color:var(--danger);background:transparent;border-color:transparent}
+.btn.danger:hover{background:var(--danger12);color:var(--danger);border-color:transparent}
+.btn.sm{padding:6px 10px;min-height:32px;font-size:12px;line-height:16px;letter-spacing:.2px;margin:0}
+.btn:disabled,.btn[disabled]{background:var(--surface);border-color:transparent;color:var(--sub);opacity:.7;pointer-events:none}
+.btn.primary:disabled{background:var(--surface);color:var(--sub)}
+a.btn{text-decoration:none}
+/* ChoiceChip APK persis */
+.choicechip{background:var(--surface);border:1px solid var(--line);color:var(--text);border-radius:8px;
+ padding:8px 12px;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.2px;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+.choicechip:hover{border-color:var(--accent)}
+.choicechip.sel{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.choicechip:disabled{color:rgba(167,175,184,.45);cursor:default}
+.chiprow{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0 12px}
+.chip{display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;background:var(--accent12);border:0;color:var(--accent);font-size:12px;line-height:16px;font-weight:500;letter-spacing:.2px}
+/* SegmentedRow APK persis */
+.tabs{display:flex;gap:0;width:100%;max-width:720px;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:4px;margin-bottom:14px}
+.tabs button{flex:1;min-height:48px;background:transparent;border:0;color:var(--sub);padding:10px 8px;border-radius:8px;
+ font-size:14px;line-height:18px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background .15s,color .15s}
+.tabs button:hover{color:var(--text);background:rgba(227,164,85,.08)}
+.tabs button.on{background:var(--accent);color:var(--accent-ink);font-weight:500}
+/* OutlinedTextField APK */
+input,select,textarea{background:var(--raised);border:1px solid var(--line);color:var(--text);border-radius:10px;
+ padding:14px 16px;min-height:56px;font-size:16px;line-height:24px;outline:none;caret-color:var(--accent);transition:border-color .15s}
+input::placeholder,textarea::placeholder{color:rgba(167,175,184,.7)}
+input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+textarea{font-size:13px;line-height:19px}
+select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,var(--sub) 50%),linear-gradient(135deg,var(--sub) 50%,transparent 50%);background-position:calc(100% - 20px) 55%,calc(100% - 14px) 55%;background-size:6px 6px;background-repeat:no-repeat;padding-right:40px}
+input[type=number]{-moz-appearance:textfield}
+input[type=checkbox]{appearance:none;-webkit-appearance:none;width:18px;height:18px;min-height:18px;padding:0;margin:0 8px 0 0;
+ border:2px solid var(--sub);border-radius:2px;background:transparent;vertical-align:-3px;cursor:pointer;position:relative;flex:none}
+input[type=checkbox]:checked{background:var(--accent);border-color:var(--accent)}
+input[type=checkbox]:checked::after{content:"✓";position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--accent-ink);font-size:13px;font-weight:700;line-height:1}
+/* Switch Material3 + warna APK */
+.switchrow{display:flex;align-items:center;gap:12px}
+.switchrow .grow{flex:1;min-width:0}
+.switch{position:relative;display:inline-block;width:52px;height:32px;flex:none;cursor:pointer}
+.switch input{position:absolute;opacity:0;width:100%;height:100%;min-height:0;margin:0;cursor:pointer}
+.switch .track{position:absolute;inset:0;border-radius:999px;background:var(--raised);border:2px solid var(--line);transition:background .18s,border-color .18s;pointer-events:none}
+.switch .track::after{content:"";position:absolute;top:50%;left:6px;width:16px;height:16px;border-radius:50%;
+ background:var(--sub);transform:translateY(-50%);transition:left .18s,width .18s,height .18s,background .18s}
+.switch input:checked + .track{background:var(--accent);border-color:var(--accent)}
+.switch input:checked + .track::after{left:24px;width:24px;height:24px;background:var(--accent-ink)}
+.switch input:focus-visible + .track{outline:2px solid var(--accent);outline-offset:2px}
+.switch input:disabled{cursor:default}
+.switch input:disabled + .track{opacity:.45}
+/* AlertDialog APK */
+.modalwrap{background:rgba(0,0,0,.6);padding:20px}
+.modal{width:min(94vw,560px);max-height:88vh;background:var(--raised);border:0;border-radius:20px;padding:24px;box-shadow:0 24px 60px rgba(0,0,0,.55)}
+.modal.card{background:var(--raised)}
+.modal h3{font-size:20px;line-height:26px;font-weight:600;margin:0 0 12px}
+.modal input,.modal select,.modal textarea{background:var(--surface)}
+.modal .row{justify-content:flex-end;gap:4px}
+.modal .row .btn{background:transparent;border-color:transparent;color:var(--sub);padding:10px 12px}
+.modal .row .btn:hover{background:rgba(167,175,184,.1);color:var(--text)}
+.modal .row .btn.primary{background:transparent;color:var(--accent)}
+.modal .row .btn.primary:hover{background:var(--accent12);color:var(--accent)}
+.modal .row .btn.danger{background:transparent;color:var(--danger)}
+.modal .row .btn.danger:hover{background:var(--danger12);color:var(--danger)}
+.modal .lbl{margin-top:4px}
+.modal p.muted{margin:0 0 4px}
+/* tabel, log, progress, toast, skeleton */
+.tblwrap{background:var(--surface);border:1px solid var(--line);border-radius:14px}
+th{font-size:12px;line-height:16px;font-weight:500;letter-spacing:.2px;padding:12px 16px;border-bottom:1px solid var(--line)}
+td{font-size:14px;line-height:20px;padding:12px 16px;border-bottom:1px solid var(--line70)}
+pre{background:var(--ink);border:1px solid var(--line);border-radius:12px;padding:16px;font-size:12px;line-height:16px;color:var(--sub)}
+#termOut{background:#000;color:var(--text);font-size:13px;line-height:19px;border-radius:14px}
+.bar{height:4px;background:rgba(167,175,184,.15);margin-top:10px}
+.bar i{background:var(--accent)}
+#toast{background:var(--raised);border:1px solid var(--line);border-radius:8px;padding:14px 16px;font-size:14px;line-height:20px;box-shadow:0 12px 32px rgba(0,0,0,.5)}
+#toast.bad{border-color:var(--danger);color:var(--danger)}
+.skel .skline{background:linear-gradient(90deg,var(--raised) 25%,#23272d 50%,var(--raised) 75%);background-size:200% 100%}
+.keys button{background:transparent;border:1px solid var(--line);color:var(--text);padding:8px 12px;border-radius:8px;font-size:12px;line-height:16px;font-weight:500}
+.keys button:hover{border-color:var(--accent);color:var(--accent)}
+.keys button.send{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.crumbs button{background:var(--surface);border:1px solid var(--line);color:var(--text);padding:8px 12px;border-radius:8px;font-size:12px;line-height:16px;font-weight:500}
+.crumbs button:hover{border-color:var(--accent);color:var(--accent)}
+.empty{padding:16px;font-size:14px;line-height:20px;color:var(--sub)}
+.kv{font-size:14px;line-height:20px;gap:8px 16px}
+.row{gap:8px}
+@media(max-width:820px){
+ aside{width:100%;background:var(--ink);border-top:1px solid var(--line);padding:6px 4px calc(6px + env(safe-area-inset-bottom))}
+ nav{gap:0}
+ nav button{flex:1 1 0;flex-direction:column;gap:4px;padding:6px 2px;font-size:12px;line-height:16px;letter-spacing:.2px;border-radius:0;min-width:0;overflow:hidden}
+ nav button svg{width:24px;height:24px;padding:4px 0;border-radius:999px;box-sizing:content-box;max-width:100%}
+ nav button:hover{background:transparent}
+ nav button.on{background:transparent;color:var(--accent)}
+ nav button.on svg{background:var(--accent);color:var(--accent-ink);padding:4px 16px}
+ main{padding:16px 20px 110px}
+ .tabs button{font-size:12px;padding:10px 4px}
+ .modal{padding:24px}
+}
 </style></head><body>
 <aside>
 <div class="brand"><div class="mark"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></div>
-<div><b>AndroidVPS</b><span>Panel web v1.3.2</span></div></div>
+<div><b>AndroidVPS</b><span>Panel web v1.4.0</span></div></div>
 <nav id="nav"><button data-v="dash" class="on" onclick="go('dash')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg>Home</button><button data-v="services" class="" onclick="go('services')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>Services</button><button data-v="projects" class="" onclick="go('projects')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects</button><button data-v="files" class="" onclick="go('files')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>File</button><button data-v="term" class="" onclick="go('term')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>Terminal</button><button data-v="tunnel" class="" onclick="go('tunnel')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19a4.5 4.5 0 0 0 .4-9A7 7 0 0 0 4.3 12 4 4 0 0 0 6 19z"/></svg>Tunnel</button><button data-v="settings" class="" onclick="go('settings')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z"/></svg>Settings</button></nav>
 <div class="sidefoot"><span class="dot" id="sideDot"></span><span id="sideStat">Menghubungkan…</span><br><span id="sideHost"></span></div>
 </aside>
@@ -1717,6 +1875,7 @@ async function panelAct(a){
 }
 
 /* ===== v1.2 UI: tabs services, projects CRUD, settings lengkap, animasi ===== */
+function switchHtml(id,label){return '<label class="switch" aria-label="'+esc(label||id)+'"><input type="checkbox" id="'+id+'"><span class="track"></span></label>'}
 function toast(msg, bad){
   let t=$('toast'); if(!t){t=document.createElement('div');t.id='toast';document.body.appendChild(t)}
   t.textContent=msg; t.className='show'+(bad?' bad':'');
@@ -1795,7 +1954,7 @@ async function svcAct2(btn){
   setTimeout(vServices,1200);
 }
 async function svcDatabases(){
-  const d=await api('/api/databases'); if(view!=='services'||svcTab!=='databases')return;
+  const d=await api('/api/databases'); if(view!=='services'||(svcTab!=='databases'&&svcTab13!=='databases'))return;
   const block=(key,title,port)=>{
     const e=d[key];
     if(!e.installed)return '<div class="card fadeup"><div class="lbl">'+title+'</div><div class="sub">Tidak terpasang. Install dari aplikasi: Services → Runtimes.</div></div>';
@@ -1838,14 +1997,14 @@ function dbDrop(btn){
 const CRON_PRESETS=[['Tiap menit','* * * * *'],['Tiap 5 menit','*/5 * * * *'],['Tiap jam','0 * * * *'],
   ['Harian 03:00','0 3 * * *'],['Senin 03:00','0 3 * * 1'],['Tanggal 1 03:00','0 3 1 * *']];
 async function svcSchedules(){
-  const d=await api('/api/schedules'); if(view!=='services'||svcTab!=='schedules')return;
+  const d=await api('/api/schedules'); if(view!=='services'||(svcTab!=='schedules'&&svcTab13!=='schedules'))return;
   const jobCard=j=>'<div class="card fadeup" style="margin-bottom:12px"><div class="svc"><div style="flex:1;min-width:200px"><b>'+esc(j.name)+'</b>'+
     '<div class="sub mono">'+esc(j.schedule)+' · '+esc(j.cwd||'/root')+'</div><div class="sub mono">'+esc(j.command)+'</div></div>'+
     (j.enabled?'<span class="badge"><span class="dot" style="margin:0"></span>Aktif</span>':'<span class="badge warn">Pause</span>')+'</div>'+
     '<div class="row" style="margin-bottom:0">'+
     '<button class="btn sm" data-id="'+j.id+'" onclick="schedRun(this)">Run now</button>'+
     '<button class="btn sm" data-id="'+j.id+'" onclick="schedLog(this)">Log</button>'+
-    '<button class="btn sm" data-id="'+j.id+'" onclick="schedToggle(this)">'+(j.enabled?'Pause':'Resume')+'</button>'+
+    '<label class="switch" aria-label="Job aktif"><input type="checkbox" data-id="'+j.id+'" '+(j.enabled?'checked':'')+' onchange="schedToggle(this)"><span class="track"></span></label>'+
     '<button class="btn sm" data-id="'+j.id+'" onclick="schedEdit(this)">Edit</button>'+
     '<button class="btn sm danger" data-id="'+j.id+'" data-n="'+esc(j.name)+'" onclick="schedDel(this)">Hapus</button></div></div>';
   window._schedJobs=d.items;
@@ -1877,7 +2036,8 @@ function schedForm(job){
 function schedEdit(btn){schedForm((window._schedJobs||[]).find(j=>j.id===btn.dataset.id))}
 async function schedToggle(btn){
   const j=(window._schedJobs||[]).find(x=>x.id===btn.dataset.id); if(!j)return;
-  const d=await post('/api/schedules/save',Object.assign({},j,{enabled:!j.enabled}));
+  btn.disabled=true;
+  const d=await post('/api/schedules/save',Object.assign({},j,{enabled:btn.checked}));
   toast(d.error||(j.enabled?'Job di-pause':'Job aktif lagi'),!!d.error); vServices();
 }
 async function schedRun(btn){
@@ -1938,9 +2098,9 @@ vProjects=async function(){
     '<p class="muted" style="margin-top:16px">Manifest panel format field-nya sama dengan APK, tapi file APK ada di app storage (tidak terjangkau dari Debian) — project aplikasi muncul sebagai "terdeteksi" dan bisa diadopsi. Vhost ditulis ke ~/panel/vhosts, dan ke /etc/nginx/conf.d bila nginx ada.</p>';
 };
 function pjChips(items,sel,fn){
-  return '<div class="row" style="margin:6px 0 12px">'+items.map(function(it){
+  return '<div class="chiprow">'+items.map(function(it){
     const v=typeof it==='string'?it:it[0],label=typeof it==='string'?it:it[1];
-    return '<button type="button" class="btn sm'+(sel===v?' primary':'')+'" onclick="'+fn+'(\\''+v+'\\')">'+esc(label)+'</button>'}).join('')+'</div>';
+    return '<button type="button" class="choicechip'+(sel===v?' sel':'')+'" onclick="'+fn+'(\\''+v+'\\')">'+esc(label)+'</button>'}).join('')+'</div>';
 }
 function pjModes(rt){return rt==='php'?[['site','Site'],['direct','Direct']]:rt==='static'?[['site','Site']]:
   rt==='node'?[['direct','Direct'],['pm2','PM2']]:rt==='worker'?[['supervisor','Supervisor']]:[['direct','Direct']]}
@@ -2406,9 +2566,7 @@ vSettings=async function(){
   await _vSettings2();
   const grid=document.querySelector('#main .grid'); if(!grid)return;
   const cardEl=document.createElement('div'); cardEl.className='card fadeup';
-  cardEl.innerHTML='<div class="lbl">Keepalive anti-stop</div><div class="sub" id="kaStat">Memeriksa…</div>'+
-    '<div class="row" style="margin-bottom:0"><button class="btn primary" id="kaOn">Nyalakan keepalive</button>'+
-    '<button class="btn danger" id="kaOff">Matikan</button></div>'+
+  cardEl.innerHTML='<div class="switchrow"><div class="grow"><b>Keepalive anti-stop</b><div class="sub" id="kaStat">Memeriksa…</div></div>'+switchHtml('kaSwitch','Keepalive anti-stop')+'</div>'+
     '<div class="sub" style="margin-top:12px">Script di Debian cek panel + cloudflared + nginx tiap 30 detik, restart yang mati. '+
     '<b>Tidak bisa</b> melawan Android yang membunuh aplikasi saat layar lock. Wajib di HP:<br>'+
     '1. Aplikasi AndroidVPS → <b>Settings → Battery optimization → Request exemption</b> (Unrestricted)<br>'+
@@ -2417,12 +2575,14 @@ vSettings=async function(){
   grid.appendChild(cardEl);
   const refresh=async()=>{
     const d=await api('/api/settings/keepalive');
-    $('kaStat').innerHTML=d.running?'<span class="badge"><span class="dot" style="margin:0"></span>Keepalive jalan · PID '+d.pid+'</span>'
-      :(d.installed?'<span class="badge down">Keepalive mati</span>':'<span class="badge warn">keepalive.sh belum terpasang, update panel</span>');
+    $('kaStat').textContent=d.running?'Keepalive jalan · PID '+d.pid:(d.installed?'Keepalive mati.':'keepalive.sh belum terpasang, update panel.');
+    const sw=$('kaSwitch'); if(sw){sw.checked=!!d.running;sw.disabled=!d.installed}
   };
   refresh();
-  $('kaOn').onclick=async ev=>{spinBtn(ev.target,true);const d=await post('/api/settings/keepalive',{on:true});spinBtn(ev.target,false);toast(d.error||'Keepalive nyala',!!d.error);refresh()};
-  $('kaOff').onclick=async()=>{if(!confirm('Matikan keepalive?'))return;const d=await post('/api/settings/keepalive',{on:false});toast(d.error||'Keepalive mati',!!d.error);refresh()};
+  $('kaSwitch').onchange=async ev=>{const on=ev.target.checked;
+    if(!on&&!confirm('Matikan keepalive?')){ev.target.checked=true;return}
+    ev.target.disabled=true;const d=await post('/api/settings/keepalive',{on:on});ev.target.disabled=false;
+    toast(d.error||(on?'Keepalive nyala':'Keepalive mati'),!!d.error);refresh()};
 };
 
 
@@ -2494,9 +2654,7 @@ vSettings=async function(){
   await _vSettings3();
   const grid=document.querySelector('#main .grid'); if(!grid)return;
   const c=document.createElement('div'); c.className='card fadeup';
-  c.innerHTML='<div class="lbl">Mode root (opsional)</div><div class="sub" id="rmStat">Memeriksa…</div>'+
-    '<div class="row" style="margin-bottom:0"><button class="btn primary" id="rmOn">Aktifkan mode root</button>'+
-    '<button class="btn danger" id="rmOff">Matikan</button></div>'+
+  c.innerHTML='<div class="switchrow"><div class="grow"><b>Mode root (opsional)</b><div class="sub" id="rmStat">Memeriksa…</div></div>'+switchHtml('rmSwitch','Mode root')+'</div>'+
     '<div class="sub" style="margin-top:12px">Hanya untuk HP root. Bila aktif + su terdeteksi, keepalive menjalankan (tercatat di log): '+
     'stay_on_while_plugged_in, whitelist doze com.karuhundeveloper.androidvps, RUN_IN_BACKGROUND allow, svc wifi enable. '+
     'Prompt Magisk bisa muncul sekali: pilih Allow + ingat. DenyList tidak perlu. Battery Unrestricted tetap wajib. '+
@@ -2504,16 +2662,17 @@ vSettings=async function(){
   grid.appendChild(c);
   const refresh=async()=>{
     const d=await api('/api/settings/rootmode');
-    $('rmStat').innerHTML=(d.on?'<span class="badge">Mode root AKTIF</span>':'<span class="badge down">Mode root mati</span>')+
-      ' '+(d.suDetected?'<span class="badge">su Android terdeteksi</span>':'<span class="badge warn">su Android tidak terdeteksi dari Debian</span>');
+    $('rmStat').textContent=(d.on?'Mode root aktif':'Mode root mati')+' · '+(d.suDetected?'su Android terdeteksi':'su Android tidak terdeteksi dari Debian');
+    const sw=$('rmSwitch'); if(sw)sw.checked=!!d.on;
   };
   refresh();
-  $('rmOn').onclick=async()=>{if(!confirm('Aktifkan mode root? Keepalive akan menjalankan perintah root tercatat di log.'))return;
-    const d=await post('/api/settings/rootmode',{on:true});toast(d.error||'Mode root aktif',!!d.error);refresh()};
-  $('rmOff').onclick=async()=>{const d=await post('/api/settings/rootmode',{on:false});toast(d.error||'Mode root mati',!!d.error);refresh()};
+  $('rmSwitch').onchange=async ev=>{const on=ev.target.checked;
+    if(on&&!confirm('Aktifkan mode root? Keepalive akan menjalankan perintah root tercatat di log.')){ev.target.checked=false;return}
+    ev.target.disabled=true;const d=await post('/api/settings/rootmode',{on:on});ev.target.disabled=false;
+    toast(d.error||(on?'Mode root aktif':'Mode root mati'),!!d.error);refresh()};
 };
 
-/* ===== v1.3.2 UI rombak samain APK (label Inggris, kartu Panel, pill, segmented) ===== */
+/* ===== v1.4.0 UI rombak samain APK (label Inggris, kartu Panel, pill, segmented) ===== */
 function pill(status){const c=status==='Running'?'':status==='Starting'?'warn':status==='Error'?'down':'warn';
  return '<span class="badge '+c+'"><span class="dot'+(status==='Running'?'':' down')+'" style="margin:0"></span>'+esc(status)+'</span>'}
 function secHead(t,act){return '<div class="sechead"><h3>'+t+'</h3><div class="spacer"></div>'+(act||'')+'</div>'}
@@ -2844,8 +3003,8 @@ vSettings=async function(){
  'Biarkan Termux jalan (jangan swipe-kill). Status HP di Home langsung terisi; umur data tampil di kartu Battery, basi &gt;60 detik ditandai.</div></div>'+
  secHead('REMOTE ACCESS')+'<div class="card"><b>SSH keys</b><div id="sshKeys" class="sub">Memuat…</div></div>'+
  secHead('WEB SERVER')+'<div class="card"><div class="sub">nginx · Installed with the stack. Listens on port 8080.<br>Caddy · install dari Services → Runtimes, switch web server dari aplikasi.</div></div>'+
- secHead('UPDATES')+'<div class="card"><div class="sub">Panel web v1.3.2 · update panel dari kartu Update di atas. Update APK dari aplikasi (GitHub release + installer sistem).</div></div>'+
- secHead('ABOUT')+'<div class="card"><div class="sub">AndroidVPS Panel web v1.3.2 — rombak menyamai APK. Debian runs under proot. Fitur Android murni (battery exemption, foreground service, wake/Wi-Fi lock, install Debian/APK) tetap di aplikasi.</div></div>';
+ secHead('UPDATES')+'<div class="card"><div class="sub">Panel web v1.4.0 · update panel dari kartu Update di atas. Update APK dari aplikasi (GitHub release + installer sistem).</div></div>'+
+ secHead('ABOUT')+'<div class="card"><div class="sub">AndroidVPS Panel web v1.4.0 — rombak menyamai APK. Debian runs under proot. Fitur Android murni (battery exemption, foreground service, wake/Wi-Fi lock, install Debian/APK) tetap di aplikasi.</div></div>';
  main.appendChild(extra);
  const btn=$('rootTestBtn');
  if(btn)btn.onclick=async function(){spinBtn(btn,true);let d;try{d=await post('/api/settings/root-test',{})}catch(e){d={verdict:'Tes gagal: '+e.message}}
@@ -3735,7 +3894,7 @@ const server = http.createServer(async (req, res) => {
           { detached: true, stdio: 'ignore', env: Object.assign({}, process.env, { PANEL_DIR, PANEL_PORT: String(PORT) }) }); c.unref(); } catch (e) {} }, 700); }
       return json(res, 200, { ok: true, on: rootModeOn(), suDetected: !!androidSu(), keepaliveRestarted: !!kaPid });
     }
-    /* ----- v1.3.2 routes ----- */
+    /* ----- v1.4.0 routes ----- */
     if (p === '/api/server/action' && req.method === 'POST') {
       const d = await readJson(req); const out = [];
       const projs = loadManifest();
