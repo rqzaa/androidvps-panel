@@ -8,7 +8,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const net = require('net');
-const PANEL_VERSION = '1.4.2';
+const PANEL_VERSION = '1.4.3';
 const { exec, execFile } = require('child_process');
 
 const PORT = parseInt(process.env.PANEL_PORT || '8091', 10);
@@ -887,7 +887,10 @@ async function phoneStatus() {
     throughput, pingMs: pingCache.ms, rootDetected: !!findAndroidSu().length,
     signal: (helper && helper.signal) || (root ? root.signal : null),
     wifi: (helper && helper.wifi) || (root ? root.wifi : null),
-    helper: helper ? { path: helper.path, ageSec: helper.ageSec, stale: helper.stale } : null,
+    helper: helper ? { path: helper.path, ageSec: helper.ageSec, stale: helper.stale,
+      pid: helper.helperPid } : null,
+    antiLock: helper ? helper.antiLock : null,
+    memory: (helper && helper.memory) || localMemory(),
     rootMode: rootModeOn(), suDetail: suGrant.detail };
   phoneCache = { at: Date.now(), data };
   return data;
@@ -1068,8 +1071,150 @@ function readBatteryHelper() {
   const wifi = d.wifi && (d.wifi.ssid || num(d.wifi.rssi) != null) ? {
     ssid: d.wifi.ssid ? String(d.wifi.ssid) : null, rssi: num(d.wifi.rssi),
     linkSpeedMbps: num(d.wifi.linkSpeedMbps) } : null;
-  return { path: best.path, ageSec, stale: ageSec > 60, battery, signal, wifi };
+  const al = d.antilock && typeof d.antilock === 'object' ? {
+    applied: !!d.antilock.applied, wakeLock: !!d.antilock.wakeLock,
+    wifiSleepPolicy: num(d.antilock.wifiSleepPolicy),
+    whitelistApk: !!d.antilock.whitelistApk, whitelistTermux: !!d.antilock.whitelistTermux,
+    appopsApk: !!d.antilock.appopsApk,
+    standbyApk: d.antilock.standbyApk ? String(d.antilock.standbyApk) : null,
+    phantomMax: d.antilock.phantomMax ? String(d.antilock.phantomMax) : null,
+    dozeDisableTried: !!d.antilock.dozeDisableTried,
+    screen: d.antilock.screen ? String(d.antilock.screen) : null,
+    errors: num(d.antilock.errors) || 0 } : null;
+  const memory = d.memory && typeof d.memory === 'object' ? sanitizeMemory(d.memory) : null;
+  const lastCommand = d.lastCommand && typeof d.lastCommand === 'object' ? {
+    id: String(d.lastCommand.id || ''), action: String(d.lastCommand.action || ''),
+    ok: !!d.lastCommand.ok, detail: String(d.lastCommand.detail || '').slice(0, 300),
+    beforeAvailableKB: num(d.lastCommand.beforeAvailableKB),
+    afterAvailableKB: num(d.lastCommand.afterAvailableKB),
+    ts: num(d.lastCommand.ts) } : null;
+  return { path: best.path, ageSec, stale: ageSec > 60, battery, signal, wifi,
+    antiLock: al, memory, lastCommand, helperPid: num(d.helperPid) };
 }
+function sanitizeMemory(m) {
+  const num = v => (typeof v === 'number' && isFinite(v)) ? v : null;
+  return {
+    ramTotalKB: num(m.ramTotalKB), ramFreeKB: num(m.ramFreeKB),
+    ramAvailableKB: num(m.ramAvailableKB), cachedKB: num(m.cachedKB),
+    buffersKB: num(m.buffersKB), swapTotalKB: num(m.swapTotalKB),
+    swapFreeKB: num(m.swapFreeKB),
+    swaps: Array.isArray(m.swaps) ? m.swaps.slice(0, 8).map(s => ({
+      name: String(s.name || ''), type: String(s.type || ''),
+      sizeKB: num(s.sizeKB), usedKB: num(s.usedKB), priority: num(s.priority) })) : [],
+    zram: Array.isArray(m.zram) ? m.zram.slice(0, 4).map(z => ({
+      name: String(z.name || ''), diskSizeBytes: num(z.diskSizeBytes),
+      origBytes: num(z.origBytes), comprBytes: num(z.comprBytes),
+      memUsedBytes: num(z.memUsedBytes),
+      algorithm: z.algorithm ? String(z.algorithm) : null })) : [],
+  };
+}
+/* ----- Memory: RAM/swap/zram + pembersih aman ----- */
+function localMemory() {
+  try {
+    const txt = fs.readFileSync(process.env.PANEL_MEMINFO || '/proc/meminfo', 'utf8');
+    const kb = k => { const m = new RegExp('^' + k + ':\\s*(\\d+)', 'm').exec(txt);
+      return m ? parseInt(m[1], 10) : null; };
+    const swaps = [];
+    try {
+      for (const line of fs.readFileSync(process.env.PANEL_SWAPS || '/proc/swaps', 'utf8').split('\n').slice(1)) {
+        const p = line.trim().split(/\s+/);
+        if (p.length >= 5) swaps.push({ name: p[0], type: p[1],
+          sizeKB: parseInt(p[2], 10), usedKB: parseInt(p[3], 10), priority: parseInt(p[4], 10) });
+      }
+    } catch (e) {}
+    const zram = [];
+    try {
+      for (const name of fs.readdirSync(process.env.PANEL_ZRAM_DIR || '/sys/block')) {
+        if (!/^zram\d+$/.test(name)) continue;
+        const base = path.join(process.env.PANEL_ZRAM_DIR || '/sys/block', name);
+        const rd = f => { try { return fs.readFileSync(path.join(base, f), 'utf8').trim(); } catch (e) { return ''; } };
+        const mm = rd('mm_stat').split(/\s+/).map(Number);
+        const algo = /\[([^\]]+)\]/.exec(rd('comp_algorithm'));
+        zram.push({ name, diskSizeBytes: parseInt(rd('disksize'), 10) || null,
+          origBytes: mm[0] || null, comprBytes: mm[1] || null,
+          memUsedBytes: mm[2] || null, algorithm: algo ? algo[1] : null });
+      }
+    } catch (e) {}
+    return sanitizeMemory({ ramTotalKB: kb('MemTotal'), ramFreeKB: kb('MemFree'),
+      ramAvailableKB: kb('MemAvailable'), cachedKB: kb('Cached'), buffersKB: kb('Buffers'),
+      swapTotalKB: kb('SwapTotal'), swapFreeKB: kb('SwapFree'), swaps, zram });
+  } catch (e) { return null; }
+}
+function isEssentialProject(p) {
+  return [PORT, 8091, 10001, 8080].includes(p.port) ||
+    /relay|panel|cloudflared|nginx/i.test((p.slug || '') + ' ' + (p.name || ''));
+}
+function memorySettingsFile() { return path.join(PANEL_DIR, 'memory-settings.json'); }
+function memorySettings() {
+  const d = readJsonFile(memorySettingsFile(), {});
+  return { autoClean: !!d.autoClean,
+    thresholdPct: Math.min(90, Math.max(1, parseInt(d.thresholdPct, 10) || 10)),
+    killSlugs: Array.isArray(d.killSlugs) ? d.killSlugs.map(String).slice(0, 20) : [] };
+}
+function memoryStatus() {
+  const helper = readBatteryHelper();
+  const local = localMemory();
+  const memory = (helper && !helper.stale && helper.memory) ? helper.memory : (local || (helper && helper.memory));
+  const projects = loadManifest().map(p => {
+    const pid = projRunning(p);
+    let rssKB = null;
+    if (pid) { try { const m = /VmRSS:\s*(\d+)/.exec(fs.readFileSync('/proc/' + pid + '/status', 'utf8'));
+      if (m) rssKB = parseInt(m[1], 10); } catch (e) {} }
+    return { slug: p.slug, name: p.name, port: p.port || 0, enabled: !!p.enabled,
+      running: !!pid, pid: pid || null, rssKB, essential: isEssentialProject(p) };
+  });
+  return { memory, source: helper && !helper.stale && helper.memory ? 'battery-helper (root Android)'
+      : local ? 'Debian /proc (kernel HP yang sama)' : 'tidak terbaca',
+    helper: helper ? { path: helper.path, ageSec: helper.ageSec, stale: helper.stale,
+      pid: helper.helperPid, antiLock: helper.antiLock, lastCommand: helper.lastCommand } : null,
+    projects, settings: memorySettings(),
+    keepaliveRunning: !!keepalivePid(), rootMode: rootModeOn() };
+}
+function queueHelperCommand(action) {
+  const helper = readBatteryHelper();
+  if (!helper) return { error: 'battery-helper belum terdeteksi — jalankan helper anti-lock di Termux dulu (Settings → Anti-lock)' };
+  if (helper.stale) return { error: 'battery-helper basi ' + helper.ageSec + ' detik — helper di Termux berhenti, jalankan lagi' };
+  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  const targets = [path.join(path.dirname(helper.path), 'panel-command.json'),
+    path.join(PANEL_DIR, 'run', 'panel-command.json')];
+  for (const t of targets) {
+    try { fs.mkdirSync(path.dirname(t), { recursive: true });
+      fs.writeFileSync(t, JSON.stringify({ id, action, ts: Date.now() }));
+      return { ok: true, id, queuedTo: t };
+    } catch (e) {}
+  }
+  return { error: 'file perintah tidak bisa ditulis ke folder bersama helper' };
+}
+function cleanMemory(killSlugs) {
+  const before = (localMemory() || {}).ramAvailableKB;
+  const killed = [], skipped = [];
+  for (const slug of (killSlugs || []).map(String).slice(0, 20)) {
+    const p = loadManifest().find(x => x.slug === slug);
+    if (!p) { skipped.push(slug + ' (tidak ada)'); continue; }
+    if (isEssentialProject(p)) { skipped.push(slug + ' (esensial, tidak dibunuh)'); continue; }
+    const was = !!projRunning(p);
+    stopProject(p);
+    p.enabled = false; saveManifest(loadManifest().map(x => x.slug === slug ? p : x));
+    killed.push(slug + (was ? '' : ' (sudah mati)'));
+  }
+  const queued = queueHelperCommand('drop-caches');
+  return { beforeAvailableKB: before, killed, skipped,
+    dropCaches: queued.error ? { error: queued.error } : queued,
+    note: 'drop_caches membuang page cache, tidak menambah RAM bebas beneran — bandingkan available sebelum/sesudah di kartu Memory.' };
+}
+let _lastAutoClean = 0;
+setInterval(() => {
+  try {
+    const s = memorySettings();
+    if (!s.autoClean || Date.now() - _lastAutoClean < 10 * 60 * 1000) return;
+    const m = localMemory();
+    if (!m || !m.ramTotalKB || m.ramAvailableKB == null) return;
+    if (m.ramAvailableKB / m.ramTotalKB * 100 < s.thresholdPct) {
+      _lastAutoClean = Date.now();
+      cleanMemory(s.killSlugs);
+    }
+  } catch (e) {}
+}, 60000).unref();
 function parseSuPhone(batt, tel, wifi) {
   const grab = (txt, re) => { const m = re.exec(txt || ''); return m ? m[1] : null; };
   const level = grab(batt, /level:\s*(\d+)/);
@@ -1361,7 +1506,7 @@ button:hover{filter:brightness(1.07)}
 <label for="token">Token panel</label>
 <input id="token" type="password" name="token" placeholder="Token dari terminal HP" autocomplete="current-password" autofocus>
 <button type="submit">Masuk</button><div class="err">__ERR__</div>
-<div class="foot">Panel web v1.4.2<br>Token ada di terminal AndroidVPS:<br><code>cat ~/panel/.panel-token</code></div>
+<div class="foot">Panel web v1.4.3<br>Token ada di terminal AndroidVPS:<br><code>cat ~/panel/.panel-token</code></div>
 </form></body></html>`;
 
 const APP_HTML = `<!doctype html><html lang="id"><head><meta charset="utf-8">
@@ -1662,7 +1807,7 @@ pre{background:var(--ink);border:1px solid var(--line);border-radius:12px;paddin
 </style></head><body>
 <aside>
 <div class="brand"><div class="mark"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></div>
-<div><b>AndroidVPS</b><span>Panel web v1.4.2</span></div></div>
+<div><b>AndroidVPS</b><span>Panel web v1.4.3</span></div></div>
 <nav id="nav"><button data-v="dash" class="on" onclick="go('dash')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg>Home</button><button data-v="services" class="" onclick="go('services')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>Services</button><button data-v="projects" class="" onclick="go('projects')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects</button><button data-v="files" class="" onclick="go('files')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>File</button><button data-v="term" class="" onclick="go('term')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>Terminal</button><button data-v="tunnel" class="" onclick="go('tunnel')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19a4.5 4.5 0 0 0 .4-9A7 7 0 0 0 4.3 12 4 4 0 0 0 6 19z"/></svg>Tunnel</button><button data-v="settings" class="" onclick="go('settings')"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z"/></svg>Settings</button></nav>
 <div class="sidefoot"><span class="dot" id="sideDot"></span><span id="sideStat">Menghubungkan…</span><br><span id="sideHost"></span></div>
 </aside>
@@ -2688,7 +2833,7 @@ vSettings=async function(){
   const grid=document.querySelector('#main .grid'); if(!grid)return;
   const cardEl=document.createElement('div'); cardEl.className='card fadeup';
   cardEl.innerHTML='<div class="switchrow"><div class="grow"><b>Keepalive anti-stop</b><div class="sub" id="kaStat">Memeriksa…</div></div>'+switchHtml('kaSwitch','Keepalive anti-stop')+'</div>'+
-    '<div class="sub" style="margin-top:12px">Script di Debian cek panel + cloudflared + nginx tiap 30 detik, restart yang mati. '+
+    '<div class="sub" style="margin-top:12px">Script di Debian cek panel + cloudflared + nginx + project enabled (relay) tiap 15 detik, restart yang mati. '+
     '<b>Tidak bisa</b> melawan Android yang membunuh aplikasi saat layar lock. Wajib di HP:<br>'+
     '1. Aplikasi AndroidVPS → <b>Settings → Battery optimization → Request exemption</b> (Unrestricted)<br>'+
     '2. Matikan battery saver vendor (Xiaomi/Samsung/Oppo/Vivo) + izinkan autostart/background<br>'+
@@ -2777,7 +2922,7 @@ vSettings=async function(){
   const c=document.createElement('div'); c.className='card fadeup';
   c.innerHTML='<div class="switchrow"><div class="grow"><b>Mode root (opsional)</b><div class="sub" id="rmStat">Memeriksa…</div></div>'+switchHtml('rmSwitch','Mode root')+'</div>'+
     '<div class="sub" style="margin-top:12px">Hanya untuk HP root. Bila aktif + su terdeteksi, keepalive menjalankan (tercatat di log): '+
-    'stay_on_while_plugged_in, whitelist doze com.karuhundeveloper.androidvps, RUN_IN_BACKGROUND allow, svc wifi enable. '+
+    'kernel wake lock, wifi_sleep_policy=2, whitelist doze + appops background + standby active AndroidVPS+Termux, phantom killer off, doze/battery saver off, svc wifi enable (layar tidak dinyalakan). '+
     'Prompt Magisk bisa muncul sekali: pilih Allow + ingat. DenyList tidak perlu. Battery Unrestricted tetap wajib. '+
     'Alternatif tanpa root: Developer options → Stay awake while charging.</div>';
   grid.appendChild(c);
@@ -2815,6 +2960,15 @@ function phoneCards(d){
    d.throughput?'↑ '+d.throughput.upKBs+' KB/s · total ↓ '+fmt(d.throughput.totalRx)+' ↑ '+fmt(d.throughput.totalTx):'menghitung…')+
   card('Ping 1.1.1.1',d.pingMs!=null?d.pingMs+' ms':'—','TCP 443, maks tiap 30 detik')+
   card('CPU temp',d.cpuTempC!=null?d.cpuTempC+'°C':'—',d.cpuTempC!=null?'thermal zone Debian':'tidak terbaca dari Debian')+
+  card('Anti-lock',d.antiLock?(d.antiLock.wakeLock?'Wake lock aktif':'Wake lock TIDAK aktif'):'Helper belum jalan',
+   d.antiLock?('layar '+esc(d.antiLock.screen||'?')+' · whitelist '+(d.antiLock.whitelistApk?'✓':'✗')+
+     ' · phantom '+(d.antiLock.phantomMax==='2147483647'?'off':'?')+
+     (d.helper?' · heartbeat '+d.helper.ageSec+' dtk'+(d.helper.stale?' BASI':''):''))
+    :'layar lock bisa membunuh server — Settings → Anti-lock')+
+  card('Memory',d.memory&&d.memory.ramAvailableKB!=null?fmt(d.memory.ramAvailableKB*1024)+' available':'—',
+   d.memory?('RAM '+fmt((d.memory.ramTotalKB||0)*1024)+' · swap/zram terpakai '+
+     fmt(Math.max(0,(d.memory.swapTotalKB||0)-(d.memory.swapFreeKB||0))*1024)+' / '+fmt((d.memory.swapTotalKB||0)*1024))
+    :'tidak terbaca')+
   '</div>';
 }
 async function serverAct(action,btn){
@@ -3114,10 +3268,28 @@ vSettings=async function(){
  extra.innerHTML=secHead('DEVICE')+
  '<div class="card"><b>Battery optimization</b><div class="sub">Di aplikasi AndroidVPS → Settings → Battery optimization → Request exemption. Android tidak akan membekukan server saat layar mati. Panel web tidak bisa meminta izin ini.</div>'+
  '<div class="sub" style="margin-top:10px">Phantom process killer (Android 12+):</div><pre>adb shell device_config put activity_manager max_phantom_processes 2147483647</pre></div>'+
+ secHead('ANTI-LOCK')+
+ '<div class="card"><b>Anti-lock layar mati</b><div class="sub" id="antiLockStat">Memeriksa helper…</div>'+
+ '<div class="sub" style="margin-top:8px">Satu code di Termux (helper lama otomatis diganti):<br>'+
+ '<span class="mono">cd ~/androidvps-panel &amp;&amp; git pull &amp;&amp; su -c "sh $PWD/battery-helper.sh"</span><br>'+
+ 'Helper root menerapkan kernel wake lock (CPU tidak suspend), wifi_sleep_policy=2, doze whitelist + appops background + standby active untuk AndroidVPS+Termux, phantom killer off, battery saver/doze off — diterapkan ulang tiap menit, hasilnya diverifikasi di status di atas. Keepalive panel restart panel/cloudflared/nginx/project enabled (relay) yang mati tiap 15 detik.<br>'+
+ '<b>Batas jujur:</b> custom ROM/vendor freezer agresif masih bisa membunuh aplikasi. Opsi terakhir: Developer options → Stay awake while charging + brightness minimum.</div>'+
+ '<div class="row"><button class="btn" onclick="antiLockLoad()">Refresh status</button></div></div>'+
+ secHead('MEMORY')+
+ '<div class="card"><b>RAM / swap / zram</b><div class="sub" id="memStat">Memeriksa…</div>'+
+ '<div id="memProjects" style="margin-top:10px"></div>'+
+ '<div class="sub" style="margin-top:8px">Centang project non-esensial yang boleh dibunuh saat bersih-bersih. Panel/relay/cloudflared/nginx tidak pernah dibunuh. Drop caches hanya via root helper dan jujur: itu membuang page cache, tidak menambah RAM bebas beneran — available sebelum/sesudah ditampilkan.</div>'+
+ '<div class="row"><button class="btn primary" onclick="memClean(this)">Bersihkan RAM</button>'+
+ '<button class="btn danger" onclick="memResetSwap(this)">Reset swap/zram</button>'+
+ '<button class="btn" onclick="memLoad()">Refresh</button></div>'+
+ '<div class="sub" id="memResult"></div>'+
+ '<div class="switchrow" style="margin-top:12px"><div class="grow"><b>Auto-clean</b><div class="sub">Bila RAM available di bawah threshold: drop caches via helper + bunuh project tercentang. Cek tiap menit, maks sekali 10 menit.</div></div>'+switchHtml('memAutoSwitch','Auto-clean')+'</div>'+
+ '<div class="row"><label class="sub">Threshold available %</label><input id="memThreshold" type="number" min="1" max="90" style="width:90px">'+
+ '<button class="btn" onclick="memSaveSettings(this)">Simpan auto-clean</button></div></div>'+
  secHead('ROOT / STATUS HP')+
  '<div class="card"><b>Tes akses root</b><div class="sub">Cek root Android terjangkau dari Debian untuk baterai/sinyal. Catatan: uid=0 di Debian itu root proot palsu — yang dihitung hanya su Android + dumpsys yang terbukti jalan.</div>'+
  '<div class="row"><button class="btn primary" id="rootTestBtn">Tes akses root</button></div><div id="rootTestOut" class="hide"></div>'+
- '<div class="lbl" style="margin-top:14px">Baterai/sinyal via battery-helper (jalur yang jalan di proot)</div>'+
+ '<div class="lbl" style="margin-top:14px">Anti-lock + baterai/sinyal/memory via battery-helper (jalur yang jalan di proot)</div>'+
  '<div class="sub">Panel di dalam proot tidak bisa menyentuh Android langsung. Helper kecil ini jalan di sisi Android sebagai root, menulis baterai/sinyal tiap 15 detik ke <span class="mono">/sdcard/AndroidVPS/battery.json</span>, panel membacanya realtime.</div>'+
  '<div class="sub" style="margin-top:8px">1. Install <b>Termux</b> (F-Droid), buka, lalu:<br><span class="mono">pkg install -y git</span><br>'+
  '2. Ambil helper:<br><span class="mono">git clone https://github.com/rqzaa/androidvps-panel.git</span><br>'+
@@ -3125,9 +3297,10 @@ vSettings=async function(){
  'Biarkan Termux jalan (jangan swipe-kill). Status HP di Home langsung terisi; umur data tampil di kartu Battery, basi &gt;60 detik ditandai.</div></div>'+
  secHead('REMOTE ACCESS')+'<div class="card"><b>SSH keys</b><div id="sshKeys" class="sub">Memuat…</div></div>'+
  secHead('WEB SERVER')+'<div class="card"><div class="sub">nginx · Installed with the stack. Listens on port 8080.<br>Caddy · install dari Services → Runtimes, switch web server dari aplikasi.</div></div>'+
- secHead('UPDATES')+'<div class="card"><div class="sub">Panel web v1.4.2 · update panel dari kartu Update di atas. Update APK dari aplikasi (GitHub release + installer sistem).</div></div>'+
- secHead('ABOUT')+'<div class="card"><div class="sub">AndroidVPS Panel web v1.4.2 — rombak menyamai APK. Debian runs under proot. Fitur Android murni (battery exemption, foreground service, wake/Wi-Fi lock, install Debian/APK) tetap di aplikasi.</div></div>';
+ secHead('UPDATES')+'<div class="card"><div class="sub">Panel web v1.4.3 · update panel dari kartu Update di atas. Update APK dari aplikasi (GitHub release + installer sistem).</div></div>'+
+ secHead('ABOUT')+'<div class="card"><div class="sub">AndroidVPS Panel web v1.4.3 — rombak menyamai APK. Debian runs under proot. Fitur Android murni (battery exemption, foreground service, wake/Wi-Fi lock, install Debian/APK) tetap di aplikasi.</div></div>';
  main.appendChild(extra);
+ antiLockLoad();memLoad();
  const btn=$('rootTestBtn');
  if(btn)btn.onclick=async function(){spinBtn(btn,true);let d;try{d=await post('/api/settings/root-test',{})}catch(e){d={verdict:'Tes gagal: '+e.message}}
   spinBtn(btn,false);const out=$('rootTestOut');out.classList.remove('hide');
@@ -3143,6 +3316,87 @@ async function sshKeyDel(i){
  if(!confirm('Hapus SSH key ini?'))return;
  const d=await post('/api/settings/ssh/keys/delete',{index:i});
  toast(d.error||'Key dihapus',!!d.error);vSettings();
+}
+/* Anti-lock + Memory UI */
+function yn(v){return v?'✓':'✗'}
+async function antiLockLoad(){
+ const box=$('antiLockStat');if(!box)return;
+ try{const d=await api('/api/settings/antilock');const a=d.antiLock;
+  box.innerHTML=!d.helperDetected?'❌ Helper belum terdeteksi. Jalankan satu code di bawah di Termux.':
+   (d.helperStale?'⚠️ Helper BASI '+d.helperAgeSec+' detik — Termux/helper berhenti, jalankan lagi.':
+    '✅ Helper jalan · heartbeat '+d.helperAgeSec+' detik lalu'+(d.helperPid?' · PID '+d.helperPid:''))+
+   (a?'<br>Wake lock kernel '+yn(a.wakeLock)+' · wifi_sleep_policy '+(a.wifiSleepPolicy==null?'?':a.wifiSleepPolicy)+
+    ' · whitelist APK '+yn(a.whitelistApk)+' Termux '+yn(a.whitelistTermux)+
+    ' · appops background '+yn(a.appopsApk)+' · standby '+esc(a.standbyApk||'?')+
+    '<br>Phantom max '+esc(a.phantomMax||'?')+(a.phantomMax==='2147483647'?' (killer off)':'')+
+    ' · layar '+esc(a.screen||'?')+' · error apply '+a.errors:'<br>Helper versi lama, belum lapor anti-lock — update + jalankan ulang helper.')+
+   '<br>Keepalive panel '+(d.keepaliveRunning?'jalan ✓':'MATI ✗ — nyalakan Keepalive anti-stop di atas');
+ }catch(e){box.textContent='Gagal memuat status anti-lock: '+e.message}
+}
+function memCheckedSlugs(){
+ return Array.prototype.slice.call(document.querySelectorAll('.memKill:checked')).map(function(x){return x.value});
+}
+async function memLoad(){
+ const box=$('memStat');if(!box)return;
+ try{const d=await api('/api/memory');const m=d.memory;
+  if(!m){box.textContent='Memory tidak terbaca.';return}
+  const usedKB=(m.ramTotalKB||0)-(m.ramAvailableKB||0);
+  const swapUsed=Math.max(0,(m.swapTotalKB||0)-(m.swapFreeKB||0));
+  box.innerHTML='Sumber: '+esc(d.source)+'<br>'+
+   'RAM total '+fmt((m.ramTotalKB||0)*1024)+' · available <b>'+fmt((m.ramAvailableKB||0)*1024)+'</b>'+
+   ' · free '+fmt((m.ramFreeKB||0)*1024)+' · cache '+fmt((m.cachedKB||0)*1024)+
+   ' · terpakai (total-available) '+fmt(usedKB*1024)+'<br>'+
+   'Swap/zram total '+fmt((m.swapTotalKB||0)*1024)+' · terpakai '+fmt(swapUsed*1024)+
+   ' · free '+fmt((m.swapFreeKB||0)*1024)+
+   (m.swaps&&m.swaps.length?'<br>'+m.swaps.map(function(s){return esc(s.name)+' '+fmt((s.usedKB||0)*1024)+' / '+fmt((s.sizeKB||0)*1024)}).join(' · '):'')+
+   (m.zram&&m.zram.length?'<br>'+m.zram.map(function(z){return esc(z.name)+' disk '+fmt(z.diskSizeBytes||0)+
+     (z.algorithm?' · '+esc(z.algorithm):'')+(z.origBytes?' · data asli '+fmt(z.origBytes)+' → kompres '+fmt(z.comprBytes||0):'')}).join(' · '):'');
+  const pj=$('memProjects');
+  if(pj)pj.innerHTML=d.projects.length?d.projects.map(function(p){
+    const checked=d.settings.killSlugs.indexOf(p.slug)>=0;
+    return '<label class="switchrow" style="padding:6px 0"><input type="checkbox" class="memKill" value="'+esc(p.slug)+'"'+
+     (checked?' checked':'')+(p.essential?' disabled':'')+'><span class="grow"><b>'+esc(p.name)+'</b> <span class="sub">'+
+     (p.port?':'+p.port+' · ':'')+(p.running?'Running':'Stopped')+(p.rssKB?' · RSS '+fmt(p.rssKB*1024):'')+
+     (p.essential?' · ESENSIAL, tidak dibunuh':'')+'</span></span></label>'}).join('')
+   :'<div class="sub">Belum ada project.</div>';
+  const sw=$('memAutoSwitch');if(sw)sw.checked=!!d.settings.autoClean;
+  const th=$('memThreshold');if(th)th.value=d.settings.thresholdPct;
+  const lc=d.helper&&d.helper.lastCommand;
+  const res=$('memResult');
+  if(res&&lc)res.innerHTML='Perintah helper terakhir: '+esc(lc.action)+' '+(lc.ok?'✓':'✗')+' '+esc(lc.detail)+
+   (lc.beforeAvailableKB!=null?' · available '+fmt(lc.beforeAvailableKB*1024)+' → '+fmt((lc.afterAvailableKB||0)*1024):'');
+ }catch(e){box.textContent='Gagal memuat memory: '+e.message}
+}
+async function memClean(btn){
+ const slugs=memCheckedSlugs();
+ if(slugs.length&&!confirm('Bunuh project tercentang ('+slugs.join(', ')+') + drop caches via root helper?'))return;
+ spinBtn(btn,true);
+ try{const d=await post('/api/memory/clean',{killSlugs:slugs});
+  $('memResult').innerHTML='Available sebelum: <b>'+fmt((d.beforeAvailableKB||0)*1024)+'</b>'+
+   (d.killed&&d.killed.length?'<br>Dibunuh: '+esc(d.killed.join(', ')):'')+
+   (d.skipped&&d.skipped.length?'<br>Dilewati: '+esc(d.skipped.join(', ')):'')+
+   '<br>Drop caches: '+(d.dropCaches&&d.dropCaches.error?'✗ '+esc(d.dropCaches.error):'terkirim ke helper, hasil tampil di Refresh')+
+   '<br>'+esc(d.note||'');
+  setTimeout(memLoad,4000);setTimeout(memLoad,12000);
+ }catch(e){toast(e.message,true)}
+ spinBtn(btn,false);
+}
+async function memResetSwap(btn){
+ if(!confirm('Reset swap/zram? Swapoff memindahkan isi swap ke RAM — bila RAM penuh bisa OOM-kill. Helper menolak bila available < swap terpakai + 256MB. Lanjut?'))return;
+ spinBtn(btn,true);
+ try{const d=await post('/api/memory/reset-swap',{confirm:true});
+  toast(d.error||'Reset swap terkirim ke helper, hasil tampil di Refresh',!!d.error);
+  setTimeout(memLoad,5000);setTimeout(memLoad,15000);
+ }catch(e){toast(e.message,true)}
+ spinBtn(btn,false);
+}
+async function memSaveSettings(btn){
+ spinBtn(btn,true);
+ try{const d=await post('/api/memory/settings',{autoClean:$('memAutoSwitch').checked,
+   thresholdPct:parseInt($('memThreshold').value,10)||10,killSlugs:memCheckedSlugs()});
+  toast(d.error||'Auto-clean tersimpan',!!d.error);memLoad();
+ }catch(e){toast(e.message,true)}
+ spinBtn(btn,false);
 }
 /* Databases detail tombol */
 const _svcDatabases13=svcDatabases;
@@ -3981,6 +4235,35 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, routes });
     }
     if (p === '/api/phone') return json(res, 200, await phoneStatus());
+    if (p === '/api/settings/antilock' && req.method === 'GET') {
+      const helper = readBatteryHelper();
+      return json(res, 200, {
+        helperDetected: !!helper, helperStale: helper ? helper.stale : null,
+        helperAgeSec: helper ? helper.ageSec : null, helperPath: helper ? helper.path : null,
+        helperPid: helper ? helper.helperPid : null,
+        antiLock: helper ? helper.antiLock : null,
+        keepaliveRunning: !!keepalivePid(), rootMode: rootModeOn(),
+        command: 'cd ~/androidvps-panel && git pull && su -c "sh $PWD/battery-helper.sh"' });
+    }
+    if (p === '/api/memory' && req.method === 'GET') return json(res, 200, memoryStatus());
+    if (p === '/api/memory/clean' && req.method === 'POST') {
+      const d = await readJson(req);
+      return json(res, 200, Object.assign({ ok: true }, cleanMemory(d.killSlugs || [])));
+    }
+    if (p === '/api/memory/reset-swap' && req.method === 'POST') {
+      const d = await readJson(req);
+      if (!d.confirm) return json(res, 400, { error: 'reset swap/zram butuh konfirmasi: swapoff memindahkan isi swap ke RAM, bisa OOM bila RAM penuh (helper menolak bila available kurang)' });
+      const q = queueHelperCommand('reset-swap');
+      return json(res, q.error ? 400 : 200, q);
+    }
+    if (p === '/api/memory/settings' && req.method === 'POST') {
+      const d = await readJson(req);
+      const s = { autoClean: !!d.autoClean,
+        thresholdPct: Math.min(90, Math.max(1, parseInt(d.thresholdPct, 10) || 10)),
+        killSlugs: Array.isArray(d.killSlugs) ? d.killSlugs.map(String).slice(0, 20) : [] };
+      writeJsonFile(memorySettingsFile(), s);
+      return json(res, 200, { ok: true, settings: s });
+    }
     if (p === '/api/settings/keepalive' && req.method === 'GET') {
       return json(res, 200, { running: !!keepalivePid(), pid: keepalivePid() || null,
         installed: fs.existsSync(path.join(PANEL_DIR, 'keepalive.sh')) });

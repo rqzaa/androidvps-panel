@@ -1,11 +1,27 @@
 #!/system/bin/sh
-# battery-helper.sh — jembatan baterai/sinyal Android -> panel web AndroidVPS.
+# battery-helper.sh — anti-lock + jembatan baterai/sinyal Android -> panel
+# web AndroidVPS. v1.4.3: layar mati/lock tidak lagi membunuh server.
 #
 # Kenapa perlu: panel jalan di dalam Debian proot; /system Android tidak
-# ter-bind ke proot, jadi panel tidak bisa membaca dumpsys walau HP root
+# ter-bind ke proot, jadi panel tidak bisa menyentuh Android walau HP root
 # (uid=0 di Debian itu root proot palsu). Helper ini jalan di sisi Android
-# sebagai root, menulis JSON tiap 15 detik ke folder bersama, panel
-# membacanya realtime.
+# sebagai root: (1) menerapkan anti-lock, (2) menulis JSON tiap 15 detik ke
+# folder bersama, panel membacanya realtime (Settings -> Anti-lock).
+#
+# Anti-lock yang diterapkan (best-effort, hasil diverifikasi + dilaporkan
+# ke panel, bukan sekadar diklaim):
+#   - kernel partial wake lock (/sys/power/wake_lock): CPU tidak suspend
+#     walau layar mati; dilepas saat helper berhenti (Ctrl+C)
+#   - termux-wake-lock bila Termux:API terpasang
+#   - wifi_sleep_policy=2 (Wi-Fi tidak tidur), svc wifi enable
+#   - doze whitelist + appops RUN_IN_BACKGROUND/RUN_ANY_IN_BACKGROUND
+#     allow + standby bucket active untuk AndroidVPS + Termux
+#   - phantom process killer dimatikan (max_phantom_processes raksasa +
+#     monitor phantom procs off) — ini yang sering membunuh proot
+#   - battery saver (low_power) dimatikan, doze dimatikan
+#     (DISABLE_DOZE=0 untuk melewati yang terakhir)
+# APK sendiri sudah memegang partial wake lock + Wi-Fi lock selama server
+# start; helper ini menutup celah doze/phantom/vendor freezer di atasnya.
 #
 # Cara pakai (Termux):
 #   pkg install -y git
@@ -13,17 +29,45 @@
 #   cd ~/androidvps-panel && su -c "sh $PWD/battery-helper.sh"
 # Prompt Magisk: tap Allow + centang ingat pilihan. Kalau prompt tidak
 # muncul, buka aplikasi Magisk -> Superuser, beri izin root ke Termux,
-# lalu ulangi. Biarkan Termux jalan (jangan swipe-kill).
+# lalu ulangi. Biarkan Termux jalan (jangan swipe-kill), layar boleh mati.
 # Berhenti: Ctrl+C. Sekali jalan saja: battery-helper.sh --once
+# Update helper lama: jalankan perintah yang sama, instance lama dimatikan
+# by PID otomatis.
 #
-# Aman: hanya membaca dumpsys battery/telephony/wifi + menulis satu file
-# JSON. Tidak ada token, tidak ada jaringan, tidak mengubah setting apa pun.
+# Batas jujur: custom ROM/vendor freezer agresif masih bisa membunuh
+# aplikasi. Opsi terakhir: Developer options -> Stay awake while charging
+# + brightness minimum (layar redup, server pasti hidup).
 #
-# Env opsional: OUT=/path/battery.json  INTERVAL=15  DUMPSYS=/system/bin/dumpsys
+# Memory: helper juga menulis RAM/swap/zram (/proc/meminfo, /proc/swaps,
+# /sys/block/zram*) tiap loop, dan menjalankan perintah allowlist dari
+# panel (file panel-command.json di folder yang sama): drop-caches dan
+# reset-swap (ditolak bila RAM available tidak cukup menampung swap
+# terpakai + 256MB). Hasil + available sebelum/sesudah dilaporkan balik
+# di battery.json. Jujur: drop_caches membuang page cache, tidak menambah
+# RAM bebas beneran — angka available sebelum/sesudah yang bicara.
+#
+# Env opsional: OUT=/path/battery.json INTERVAL=15 DUMPSYS=dumpsys
+#   ANTI_LOCK=1 DISABLE_DOZE=1 APK_PKG=... TERMUX_PKG=com.termux
 
 INTERVAL="${INTERVAL:-15}"
 DUMPSYS="${DUMPSYS:-dumpsys}"
 OUT="${OUT:-/sdcard/AndroidVPS/battery.json}"
+ANTI_LOCK="${ANTI_LOCK:-1}"
+DISABLE_DOZE="${DISABLE_DOZE:-1}"
+APK_PKG="${APK_PKG:-com.karuhundeveloper.androidvps}"
+TERMUX_PKG="${TERMUX_PKG:-com.termux}"
+WAKE_LOCK_FILE="${WAKE_LOCK_FILE:-/sys/power/wake_lock}"
+WAKE_UNLOCK_FILE="${WAKE_UNLOCK_FILE:-/sys/power/wake_unlock}"
+WAKE_NAME="androidvps-antilock"
+LOOP=0
+APPLY_ERRORS=0
+APPLIED=0
+MEMINFO_FILE="${MEMINFO_FILE:-/proc/meminfo}"
+SWAPS_FILE="${SWAPS_FILE:-/proc/swaps}"
+ZRAM_DIR="${ZRAM_DIR:-/sys/block}"
+DROP_CACHES_FILE="${DROP_CACHES_FILE:-/proc/sys/vm/drop_caches}"
+COMPACT_FILE="${COMPACT_FILE:-/proc/sys/vm/compact_memory}"
+LAST_CMD_JSON="null"
 
 # Folder bersama: /sdcard biasanya terbaca panel. Kalau gagal tulis,
 # coba storage emulated, terakhir folder home.
@@ -34,9 +78,187 @@ pick_out() {
   OUT="$HOME/battery.json"
 }
 pick_out
+OUT_DIR="$(dirname "$OUT")"
+PIDFILE="$OUT_DIR/.battery-helper.pid"
+
+# Satu instance: matikan helper lama by PID (cek cmdline, bukan pkill).
+if [ "$1" != "--once" ] && [ -f "$PIDFILE" ]; then
+  OLD="$(cat "$PIDFILE" 2>/dev/null)"
+  if [ -n "$OLD" ] && [ "$OLD" != "$$" ] && kill -0 "$OLD" 2>/dev/null; then
+    if tr '\0' ' ' < "/proc/$OLD/cmdline" 2>/dev/null | grep -q battery-helper; then
+      echo "battery-helper lama (PID $OLD) dimatikan, diganti instance ini."
+      kill "$OLD" 2>/dev/null
+      sleep 1
+    fi
+  fi
+  echo $$ > "$PIDFILE" 2>/dev/null
+fi
+
+release_wakelock() {
+  [ -w "$WAKE_UNLOCK_FILE" ] && echo "$WAKE_NAME" > "$WAKE_UNLOCK_FILE" 2>/dev/null
+  [ "$1" != "--once" ] && rm -f "$PIDFILE" 2>/dev/null
+}
+trap 'release_wakelock; exit 0' INT TERM
 
 san() { printf '%s' "$1" | tr -d '"\\' | tr -d '\n\r\t'; }
 num_or_null() { case "$1" in ''|*[!0-9.-]*) printf 'null' ;; *) printf '%s' "$1" ;; esac; }
+bool() { [ "$1" = "1" ] && printf 'true' || printf 'false'; }
+
+run_cmd() {
+  # best-effort: gagal dicatat, tidak menghentikan helper
+  if ! "$@" >/dev/null 2>&1; then
+    APPLY_ERRORS=$((APPLY_ERRORS + 1))
+    echo "anti-lock gagal: $* (ROM menolak / perintah tidak ada)"
+  fi
+}
+
+apply_antilock() {
+  [ "$ANTI_LOCK" = "1" ] || return 0
+  APPLY_ERRORS=0
+  # Kernel partial wake lock: cegah CPU suspend tanpa layar nyala.
+  if [ -w "$WAKE_LOCK_FILE" ]; then
+    echo "$WAKE_NAME" > "$WAKE_LOCK_FILE" 2>/dev/null || APPLY_ERRORS=$((APPLY_ERRORS + 1))
+  else
+    APPLY_ERRORS=$((APPLY_ERRORS + 1))
+    echo "anti-lock: $WAKE_LOCK_FILE tidak bisa ditulis (bukan root?)"
+  fi
+  # Termux wake lock bila Termux:API ada (best-effort, sebagai root
+  # intent-nya kadang ditolak — kernel wake lock di atas yang utama).
+  for twl in "$(command -v termux-wake-lock 2>/dev/null)" \
+             /data/data/com.termux/files/usr/bin/termux-wake-lock; do
+    [ -n "$twl" ] && [ -x "$twl" ] && { "$twl" >/dev/null 2>&1; break; }
+  done
+  # Wi-Fi tidak tidur saat layar mati.
+  run_cmd settings put global wifi_sleep_policy 2
+  run_cmd svc wifi enable
+  # Battery saver + adaptive battery mati.
+  run_cmd settings put global low_power 0
+  run_cmd settings put global adaptive_battery_management_enabled 0
+  # Phantom process killer (Android 12+): pembunuh proot nomor satu.
+  run_cmd device_config put activity_manager max_phantom_processes 2147483647
+  run_cmd settings put global settings_enable_monitor_phantom_procs false
+  # Doze mati total (server colok charger; DISABLE_DOZE=0 untuk skip).
+  [ "$DISABLE_DOZE" = "1" ] && run_cmd "$DUMPSYS" deviceidle disable
+  for pkg in "$APK_PKG" "$TERMUX_PKG"; do
+    run_cmd "$DUMPSYS" deviceidle whitelist "+$pkg"
+    run_cmd cmd appops set "$pkg" RUN_IN_BACKGROUND allow
+    run_cmd cmd appops set "$pkg" RUN_ANY_IN_BACKGROUND allow
+    run_cmd am set-standby-bucket "$pkg" active
+  done
+  APPLIED=1
+}
+
+# Verifikasi keadaan nyata untuk dilaporkan ke panel (bukan klaim).
+antilock_json() {
+  if [ "$ANTI_LOCK" != "1" ]; then printf 'null'; return; fi
+  WL=0
+  [ -r "$WAKE_LOCK_FILE" ] && grep -qw "$WAKE_NAME" "$WAKE_LOCK_FILE" 2>/dev/null && WL=1
+  WSP="$(settings get global wifi_sleep_policy 2>/dev/null)"
+  WHITELIST="$($DUMPSYS deviceidle whitelist 2>/dev/null)"
+  WL_APK=0; printf '%s\n' "$WHITELIST" | grep -q "$APK_PKG" && WL_APK=1
+  WL_TMX=0; printf '%s\n' "$WHITELIST" | grep -q "$TERMUX_PKG" && WL_TMX=1
+  APPOPS="$(cmd appops get "$APK_PKG" RUN_ANY_IN_BACKGROUND 2>/dev/null)"
+  AO=0; printf '%s' "$APPOPS" | grep -qi allow && AO=1
+  BUCKET="$(am get-standby-bucket "$APK_PKG" 2>/dev/null | tr -d ' \n\r')"
+  PHANTOM="$(device_config get activity_manager max_phantom_processes 2>/dev/null | tr -d ' \n\r')"
+  SCREEN="$($DUMPSYS power 2>/dev/null | sed -n 's/.*mWakefulness=\([A-Za-z]*\).*/\1/p' | head -1)"
+  printf '{"applied":%s,"wakeLock":%s,"wifiSleepPolicy":%s,"whitelistApk":%s,"whitelistTermux":%s,"appopsApk":%s,"standbyApk":%s,"phantomMax":%s,"dozeDisableTried":%s,"screen":%s,"errors":%s}' \
+    "$(bool "$APPLIED")" "$(bool "$WL")" "$(num_or_null "$WSP")" \
+    "$(bool "$WL_APK")" "$(bool "$WL_TMX")" "$(bool "$AO")" \
+    "$([ -n "$BUCKET" ] && printf '"%s"' "$(san "$BUCKET")" || printf 'null')" \
+    "$([ -n "$PHANTOM" ] && printf '"%s"' "$(san "$PHANTOM")" || printf 'null')" \
+    "$(bool "$DISABLE_DOZE")" \
+    "$([ -n "$SCREEN" ] && printf '"%s"' "$(san "$SCREEN")" || printf 'null')" \
+    "$APPLY_ERRORS"
+}
+
+mem_kb() { sed -n "s/^$1:[[:space:]]*\([0-9]*\).*/\1/p" "$MEMINFO_FILE" 2>/dev/null | head -1; }
+
+memory_json() {
+  SWAPS_JSON=""; FIRST=1
+  if [ -r "$SWAPS_FILE" ]; then
+    while read -r NAME TYPE SIZE USED PRIO; do
+      case "$NAME" in Filename|'') continue ;; esac
+      [ "$FIRST" = 1 ] || SWAPS_JSON="$SWAPS_JSON,"
+      FIRST=0
+      SWAPS_JSON="$SWAPS_JSON{\"name\":\"$(san "$NAME")\",\"type\":\"$(san "$TYPE")\",\"sizeKB\":$(num_or_null "$SIZE"),\"usedKB\":$(num_or_null "$USED"),\"priority\":$(num_or_null "$PRIO")}"
+    done < "$SWAPS_FILE"
+  fi
+  ZRAM_JSON=""; FIRST=1
+  for z in "$ZRAM_DIR"/zram*; do
+    [ -d "$z" ] || continue
+    DISK="$(cat "$z/disksize" 2>/dev/null)"
+    MM="$(cat "$z/mm_stat" 2>/dev/null)"
+    ORIG="$(printf '%s' "$MM" | awk '{print $1}')"
+    COMPR="$(printf '%s' "$MM" | awk '{print $2}')"
+    MEMUSED="$(printf '%s' "$MM" | awk '{print $3}')"
+    ALGO="$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$z/comp_algorithm" 2>/dev/null | head -1)"
+    [ "$FIRST" = 1 ] || ZRAM_JSON="$ZRAM_JSON,"
+    FIRST=0
+    ZRAM_JSON="$ZRAM_JSON{\"name\":\"$(basename "$z")\",\"diskSizeBytes\":$(num_or_null "$DISK"),\"origBytes\":$(num_or_null "$ORIG"),\"comprBytes\":$(num_or_null "$COMPR"),\"memUsedBytes\":$(num_or_null "$MEMUSED"),\"algorithm\":$([ -n "$ALGO" ] && printf '"%s"' "$(san "$ALGO")" || printf 'null')}"
+  done
+  printf '{"ramTotalKB":%s,"ramFreeKB":%s,"ramAvailableKB":%s,"cachedKB":%s,"buffersKB":%s,"swapTotalKB":%s,"swapFreeKB":%s,"swaps":[%s],"zram":[%s]}' \
+    "$(num_or_null "$(mem_kb MemTotal)")" "$(num_or_null "$(mem_kb MemFree)")" \
+    "$(num_or_null "$(mem_kb MemAvailable)")" "$(num_or_null "$(mem_kb Cached)")" \
+    "$(num_or_null "$(mem_kb Buffers)")" "$(num_or_null "$(mem_kb SwapTotal)")" \
+    "$(num_or_null "$(mem_kb SwapFree)")" "$SWAPS_JSON" "$ZRAM_JSON"
+}
+
+# Perintah allowlist dari panel: panel-command.json {"id":"...","action":"..."}
+# Hanya drop-caches + reset-swap. File dihapus setelah dijalankan.
+run_panel_command() {
+  CMD_FILE="${CMD_FILE:-$OUT_DIR/panel-command.json}"
+  [ -f "$CMD_FILE" ] || return 0
+  RAW="$(cat "$CMD_FILE" 2>/dev/null)"
+  rm -f "$CMD_FILE" 2>/dev/null
+  CID="$(printf '%s' "$RAW" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+  ACTION="$(printf '%s' "$RAW" | sed -n 's/.*"action"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+  BEFORE="$(mem_kb MemAvailable)"
+  OK=0; DETAIL=""
+  case "$ACTION" in
+    drop-caches)
+      sync
+      if echo 3 > "$DROP_CACHES_FILE" 2>/dev/null; then
+        echo 1 > "$COMPACT_FILE" 2>/dev/null
+        OK=1; DETAIL="drop_caches=3 + compact_memory"
+      else
+        DETAIL="drop_caches tidak bisa ditulis (bukan root?)"
+      fi
+      ;;
+    reset-swap)
+      SWAP_USED=$(( $(mem_kb SwapTotal) - $(mem_kb SwapFree) ))
+      AVAIL="$(mem_kb MemAvailable)"
+      # Guard: swapoff memindahkan isi swap ke RAM. Tolak bila RAM
+      # available tidak menampung swap terpakai + margin 256MB.
+      if [ -z "$AVAIL" ] || [ "$AVAIL" -lt $((SWAP_USED + 262144)) ]; then
+        DETAIL="DITOLAK: RAM available ${AVAIL:-?}KB < swap terpakai ${SWAP_USED}KB + 256MB, swapoff bisa OOM-kill server"
+      else
+        OK=1
+        while read -r NAME TYPE SIZE USED PRIO; do
+          case "$NAME" in Filename|'') continue ;; esac
+          if swapoff "$NAME" 2>/dev/null; then
+            ZN="$(basename "$NAME")"
+            if [ -w "$ZRAM_DIR/$ZN/reset" ]; then
+              echo 1 > "$ZRAM_DIR/$ZN/reset" 2>/dev/null
+              mkswap "$NAME" >/dev/null 2>&1
+            fi
+            swapon -p "${PRIO:-0}" "$NAME" 2>/dev/null || swapon "$NAME" 2>/dev/null || OK=0
+            DETAIL="$DETAIL $NAME reset+swapon"
+          else
+            OK=0; DETAIL="$DETAIL $NAME swapoff GAGAL"
+          fi
+        done < "$SWAPS_FILE"
+        [ -z "$DETAIL" ] && { OK=0; DETAIL="tidak ada swap/zram aktif"; }
+      fi
+      ;;
+    *)
+      DETAIL="action tidak dikenal/ditolak: $(san "$ACTION")"
+      ;;
+  esac
+  AFTER="$(mem_kb MemAvailable)"
+  LAST_CMD_JSON="{\"id\":\"$(san "$CID")\",\"action\":\"$(san "$ACTION")\",\"ok\":$(bool "$OK"),\"detail\":\"$(san "$DETAIL")\",\"beforeAvailableKB\":$(num_or_null "$BEFORE"),\"afterAvailableKB\":$(num_or_null "$AFTER"),\"ts\":$(date +%s)}"
+  echo "panel-command $ACTION ok=$OK $DETAIL"
+}
 
 collect() {
   BATT="$($DUMPSYS battery 2>/dev/null)"
@@ -72,28 +294,40 @@ collect() {
   TS="$(date +%s)"
   TMP="$OUT.tmp.$$"
   {
-    printf '{"ts":%s,"source":"battery-helper",' "$TS"
+    printf '{"ts":%s,"source":"battery-helper","helperPid":%s,' "$TS" "$$"
     printf '"battery":{"percent":%s,"status":"%s","plugged":%s,"tempC":%s,"voltageV":%s,"health":"%s","technology":"%s"},' \
       "$(num_or_null "$LEVEL")" "$(san "$STATUS")" "$(num_or_null "$PLUGGED")" "$TEMPC" "$VOLTV" "$(san "$HEALTH")" "$(san "$TECH")"
     printf '"signal":{"dbm":%s,"asu":%s,"operator":%s,"type":%s},' \
       "$(num_or_null "$DBM")" "$(num_or_null "$ASU")" \
       "$([ -n "$OPERATOR" ] && printf '"%s"' "$(san "$OPERATOR")" || printf 'null')" \
       "$([ -n "$NETTYPE" ] && printf '"%s"' "$(san "$NETTYPE")" || printf 'null')"
-    printf '"wifi":{"ssid":%s,"rssi":%s,"linkSpeedMbps":%s}}' \
+    printf '"wifi":{"ssid":%s,"rssi":%s,"linkSpeedMbps":%s},' \
       "$([ -n "$SSID" ] && printf '"%s"' "$(san "$SSID")" || printf 'null')" \
       "$(num_or_null "$RSSI")" "$(num_or_null "$LINK")"
+    printf '"antilock":%s,' "$(antilock_json)"
+    printf '"memory":%s,"lastCommand":%s}' "$(memory_json)" "$LAST_CMD_JSON"
     printf '\n'
   } > "$TMP" 2>/dev/null && mv -f "$TMP" "$OUT" 2>/dev/null
 }
 
+apply_antilock
+
 if [ "$1" = "--once" ]; then
+  run_panel_command
   collect && echo "battery-helper: tertulis ke $OUT" && cat "$OUT"
+  release_wakelock --once
   exit 0
 fi
 
-echo "battery-helper jalan: menulis $OUT tiap ${INTERVAL} detik. Ctrl+C berhenti."
-echo "Biarkan Termux tetap hidup (jangan swipe-kill), layar boleh mati."
+echo "battery-helper anti-lock jalan: menulis $OUT tiap ${INTERVAL} detik. Ctrl+C berhenti."
+echo "Wake lock + whitelist + phantom off diterapkan, layar boleh mati/lock."
+echo "Biarkan Termux tetap hidup (jangan swipe-kill). Status: panel Settings -> Anti-lock."
 while true; do
+  run_panel_command
   collect
+  LOOP=$((LOOP + 1))
+  # Terapkan ulang tiap ~1 menit: ROM/vendor kadang me-reset whitelist,
+  # appops, atau phantom limit setelah lock/update.
+  if [ $((LOOP % 4)) -eq 0 ]; then apply_antilock; fi
   sleep "$INTERVAL"
 done

@@ -50,7 +50,8 @@ fi
 # 3) Copy file baru + rotasi log lama (error lama tidak tampil lagi di dashboard)
 if [ "$SRC/server.js" != "$DIR/server.js" ]; then cp "$SRC/server.js" "$DIR/server.js"; fi
 if [ -f "$SRC/keepalive.sh" ] && [ "$SRC/keepalive.sh" != "$DIR/keepalive.sh" ]; then cp "$SRC/keepalive.sh" "$DIR/keepalive.sh"; fi
-chmod +x "$DIR/keepalive.sh" 2>/dev/null || true
+if [ -f "$SRC/battery-helper.sh" ] && [ "$SRC/battery-helper.sh" != "$DIR/battery-helper.sh" ]; then cp "$SRC/battery-helper.sh" "$DIR/battery-helper.sh"; fi
+chmod +x "$DIR/keepalive.sh" "$DIR/battery-helper.sh" 2>/dev/null || true
 if [ -f "$DIR/panel.log" ]; then mv -f "$DIR/panel.log" "$DIR/panel.log.1"; fi
 : > "$DIR/panel.log"
 
@@ -137,5 +138,9 @@ echo "JANGAN bagikan token ini ke siapa pun."
 echo "Stop panel: bash ~/panel/stop.sh | Log: tail -f ~/panel/panel.log"
 echo "WAJIB anti-stop saat layar lock: aplikasi AndroidVPS -> Settings ->"
 echo "Battery optimization -> Request exemption, matikan battery saver, colok charger."
+echo "ANTI-LOCK + MEMORY (v1.4.3): jalankan helper root di Termux, satu code:"
+echo "  cd ~/androidvps-panel && git pull && su -c \"sh \$PWD/battery-helper.sh\""
+echo "Lalu panel Settings -> Anti-lock (wake lock/whitelist/heartbeat) + Memory"
+echo "(RAM/swap/zram, Bersihkan RAM, reset swap/zram, auto-clean threshold)."
 echo "Baterai/sinyal root: panel Settings -> Mode root ON -> Tes akses root."
 echo "==============================================="

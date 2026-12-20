@@ -1,6 +1,9 @@
-# AndroidVPS Panel Web v1.4.2
+# AndroidVPS Panel Web v1.4.3
 
-v1.4.2: fix Save token Tunnel (id input tidak cocok handler), status token langsung update, Logs/Test route tidak error null.
+v1.4.3: anti-lock layar mati beneran (helper root wake lock + whitelist
++ phantom off, status terverifikasi di Settings) + Memory RAM/swap/zram
+(Bersihkan RAM aman, reset swap/zram via helper, auto-clean threshold).
+v1.4.2: fix Save token Tunnel.
 
 Panel web di dalam Debian HP (aplikasi AndroidVPS), dirombak total
 menyamai APK: label, urutan layar, kartu, pill status, segmented
@@ -77,7 +80,7 @@ anti panel kosong versi lama.
 - **Settings**: section APK `DEVICE / SERVER / PROJECTS /
   BACKUPS / REMOTE ACCESS / WEB SERVER / UPDATES / ABOUT` +
   panel: ganti token, backup/restore, log/diagnostik, update,
-  SSH keys (list/tambah/hapus), keepalive, **mode root** +
+  SSH keys (list/tambah/hapus), keepalive, **Anti-lock**, **Memory**, **mode root** +
   **Tes akses root** + panduan **battery-helper**.
 
 ## Baterai/sinyal: battery-helper (Magisk + Termux)
@@ -106,22 +109,77 @@ Prompt **Magisk** muncul: tap **Allow** + centang ingat pilihan.
 Kalau prompt tidak muncul, buka aplikasi **Magisk → Superuser**,
 beri izin root ke **Termux**, lalu ulangi perintah terakhir.
 Biarkan Termux jalan (jangan swipe-kill); layar boleh mati.
-Helper aman: hanya membaca `dumpsys battery/telephony/wifi` +
-menulis satu file JSON, tanpa token/jaringan/setting apa pun.
+Helper menulis satu file JSON (baterai/sinyal/Wi-Fi/anti-lock/
+memory), tanpa token/jaringan. Anti-lock + perintah memory
+allowlist di bawah; `ANTI_LOCK=0` untuk mode baca-saja lama.
 Sekali jalan saja: `battery-helper.sh --once`.
 
 Kalau suatu saat `su` Android + `dumpsys` memang terjangkau dari
 Debian, panel tetap membacanya langsung (Mode root + Tes akses
 root membuktikan lewat `level:` dumpsys, bukan uid=0 saja).
 
-## Anti-stop saat layar lock
+## Anti-lock: layar mati/lock server tetap hidup
 
-`keepalive.sh` cek panel + cloudflared + nginx tiap 30 detik,
-restart yang mati. **Tidak bisa melawan Android** yang membunuh
-aplikasi saat lock. Wajib: aplikasi → **Settings → Battery
-optimization → Request exemption**, battery saver mati, charger
-colok. Mode root opsional menjalankan perintah tercatat di log
-(stay awake, whitelist doze, RUN_IN_BACKGROUND, svc wifi).
+Diagnosis bad gateway saat lock: APK sebenarnya sudah memegang
+partial wake lock + Wi-Fi lock selama server start, jadi yang
+membunuh biasanya phantom process killer (Android 12+ membunuh
+anak proot), doze network restriction, atau vendor freezer —
+battery exemption saja tidak cukup.
+
+`battery-helper.sh` v1.4.3 (Termux root, satu code di atas)
+menerapkan + memverifikasi, diterapkan ulang tiap menit:
+
+- kernel partial wake lock `/sys/power/wake_lock` (CPU tidak
+  suspend walau layar mati; dilepas saat helper berhenti) +
+  `termux-wake-lock` bila Termux:API ada
+- `wifi_sleep_policy=2` + `svc wifi enable` (Wi-Fi tidak tidur;
+  Wi-Fi lock API hanya bisa dipegang aplikasi, dan APK sudah
+  memegangnya saat server start)
+- doze whitelist + appops `RUN_IN_BACKGROUND`/
+  `RUN_ANY_IN_BACKGROUND` allow + standby bucket `active` untuk
+  AndroidVPS + Termux
+- phantom killer off (`max_phantom_processes` raksasa + monitor
+  phantom procs off), battery saver + doze off
+  (`DISABLE_DOZE=0` untuk melewati doze off)
+
+Panel **Settings → Anti-lock** menampilkan bukti nyata dari
+helper: helper terdeteksi, heartbeat terakhir, wake lock aktif,
+wifi policy, whitelist, appops, standby, phantom, keadaan layar.
+`keepalive.sh` cek panel + cloudflared + nginx + project enabled
+(relay 10001 dll) tiap 15 detik, restart yang mati by PID/port;
+project yang sengaja di-Stop tidak disentuh. Mode root keepalive
+menerapkan anti-lock yang sama bila su Android terjangkau dari
+Debian (layar tidak dinyalakan).
+
+Tes: update panel + jalankan ulang helper satu code, pastikan
+Settings → Anti-lock semua ✓, lalu **lock layar 5 menit** dan cek
+relay health dari luar (mis. `curl https://relay-hp.rzganss.cv/health`)
+tetap 200. Batas jujur: custom ROM/vendor freezer agresif masih
+bisa membunuh aplikasi; opsi terakhir Developer options → **Stay
+awake while charging** + brightness minimum (layar redup).
+
+## Memory: RAM / swap / zram
+
+Panel **Settings → Memory** (+ kartu Memory di Home): RAM
+total/available/free/cache, swap/zram total/terpakai per device
+(zram disksize, algoritma, data asli→kompres) dari helper root
+tiap loop, fallback `/proc` Debian (kernel HP yang sama).
+
+- **Bersihkan RAM**: bunuh project non-esensial yang dicentang
+  user (panel/relay/cloudflared/nginx tidak pernah dibunuh,
+  checkbox-nya disabled) + drop caches via root helper
+  (`sync; echo 3 > drop_caches; compact_memory`). Jujur:
+  drop_caches membuang page cache, tidak menambah RAM bebas
+  beneran — available sebelum/sesudah ditampilkan apa adanya.
+- **Reset swap/zram**: hanya via root helper, wajib konfirmasi.
+  Helper menolak bila RAM available < swap terpakai + 256MB
+  (swapoff memindahkan isi swap ke RAM, bisa OOM-kill server).
+- **Auto-clean opsional**: threshold available % + project
+  tercentang; cek tiap menit, maks sekali 10 menit.
+
+Perintah panel→helper lewat file `panel-command.json` di folder
+bersama, allowlist hanya `drop-caches`/`reset-swap`, hasil +
+available sebelum/sesudah dilaporkan balik di kartu Memory.
 
 ## Sync dengan aplikasi
 
@@ -162,7 +220,7 @@ tetap di aplikasi.
 
 ## Paritas per layar APK vs panel
 
-| Layar APK | Panel v1.4.2 | Masih di aplikasi |
+| Layar APK | Panel v1.4.3 | Masih di aplikasi |
 |---|---|---|
 | Home | Ada: System, Start/Stop, Services, Tunnel, Activity + Status HP | Install Debian/stack |
 | Services · Processes | Ada: start/stop/restart, log, config editor | Supervisor backoff APK |
