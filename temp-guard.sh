@@ -10,6 +10,9 @@
 
 OUT_DIR=/sdcard/AndroidVPS
 mkdir -p "$OUT_DIR" 2>/dev/null
+# Termux tanpa izin storage / root SELinux: fallback ke folder script
+if [ ! -w "$OUT_DIR" ]; then OUT_DIR=$(dirname "$0"); fi
+echo "temp-guard jalan, status+log di $OUT_DIR"
 LOG="$OUT_DIR/temp-guard.log"
 STATE="$OUT_DIR/temp-guard.json"
 WARN=45
